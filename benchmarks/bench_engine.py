@@ -60,8 +60,8 @@ def workloads() -> dict[str, Callable[[], None]]:
         "app: compare all interventions and pairs (default)": lambda: _app_compare(default),
         "app: compare all interventions and pairs (cluster)": lambda: _app_compare(cluster),
         "app: exact liquidity backstop (default)": lambda: liquidity_backstop(stress(default)),
-        "app: robustness check, 10 variants (default)": lambda: _robust(default),
-        "app: robustness check, 10 variants (cluster)": lambda: _robust(cluster),
+        "app: robustness check, 12 variants (default)": lambda: _robust(default),
+        "app: robustness check, 12 variants (cluster)": lambda: _robust(cluster),
         "scale: 6 random networks, 40 firms, 800 payments": lambda: [simulate(x) for x in large],
     }
 

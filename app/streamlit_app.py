@@ -9,9 +9,11 @@ come from the engine in ``src/cyberliquidity``; nothing shown here is hardcoded.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import sys
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,15 +27,31 @@ import streamlit as st
 from pydantic import TypeAdapter, ValidationError
 
 from cyberliquidity import DISCLAIMER, Scenario, Status, __version__
-from cyberliquidity.analysis import criticality_scan, duration_profile, impact_surface, robustness, start_profile
+from cyberliquidity.analysis import (
+    NO_INTERVENTION,
+    AnchoredPlan,
+    criticality_scan,
+    duration_profile,
+    impact_surface,
+    robustness,
+    start_profile,
+)
 from cyberliquidity.audit import audit
 from cyberliquidity.briefing import briefing, disruption_phrase, robustness_paragraph
-from cyberliquidity.cascade import KIND_LABELS, analyse_cascade
+from cyberliquidity.cascade import KIND_SHORT, analyse_cascade
 from cyberliquidity.compare import INTERVENTION_LABELS, compare, run_key
 from cyberliquidity.engine import CATEGORIES
 from cyberliquidity.explain import Explainer
 from cyberliquidity.export import bundle_zip, scenario_digest, scenario_json
-from cyberliquidity.metrics import HEADLINE_METRICS, LOWER_IS_BETTER, RANKING_LABELS, mechanism_shares, obligation_rows
+from cyberliquidity.metrics import (
+    HEADLINE_METRICS,
+    LOWER_IS_BETTER,
+    METRICS,
+    RANKING_LABELS,
+    mechanism_shares,
+    obligation_rows,
+)
+from cyberliquidity.metrics import metric as metric_def
 from cyberliquidity.models import Disruption, Intervention
 from cyberliquidity.operational import OperationalModel
 from cyberliquidity.safety import APP_LIMITS, ScenarioInputError, friendly_errors, parse_scenario
@@ -46,8 +64,10 @@ from cyberliquidity.variants import (
     make_faster_recovery,
     make_offsetting,
     make_reserve,
+    observation_window,
     replace,
     suggest_backup,
+    with_intervention,
 )
 from ui import brand, charts, network
 from ui.charts import RunView
@@ -93,16 +113,9 @@ KEY_ASSUMPTIONS = [
     "Overdue value is not economic loss, and a temporary cash shortfall is not insolvency.",
 ]
 
-METRIC_KIND = {key: kind for key, _, kind in HEADLINE_METRICS}
-METRIC_LABEL = {key: label for key, label, _ in HEADLINE_METRICS}
-METRIC_LABEL.update({
-    "delayed_count": "Delayed obligations (late or unsettled)",
-    "delayed_value": "Delayed value (late or unsettled)",
-    "overdue_obligation_hours": "Overdue obligation-hours",
-    "urgent_overdue_value_hours": "Overdue value × hours of priority-1 payments",
-})
-METRIC_KIND.update({"delayed_count": "count", "delayed_value": "money", "overdue_obligation_hours": "count",
-                    "urgent_overdue_value_hours": "money_hours"})
+METRIC_LABEL = {key: m.title.replace(" x ", " × ") for key, m in METRICS.items()}  # one registry (the CLI keeps "x")
+REPLAY, COMPARE = "replay", "compare"
+MODES = {REPLAY: "Replay this file exactly", COMPARE: "Build a comparison from it"}
 
 
 # --------------------------------------------------------------- cached compute
@@ -112,13 +125,13 @@ def _interventions(text: str) -> list:
 
 
 @st.cache_resource(max_entries=48, show_spinner=False)
-def cached_compare(stress_json: str, interventions_json: str, pairs: bool):
+def cached_compare(stress_json: str, interventions_json: str, pairs: bool, exact: bool = False):
     stressed = Scenario.model_validate_json(stress_json)
     ivs = _interventions(interventions_json)
     liquidity = {"liquidity_buffer", "credit_line"}  # two liquidity instruments together say little
     packages = [(a, b) for i, a in enumerate(ivs) for b in ivs[i + 1:]
                 if {a.type, b.type} != liquidity] if pairs else []
-    return compare(stressed, ivs, packages=packages)
+    return compare(stressed, ivs, packages=packages, exact=exact)
 
 
 @st.cache_resource(max_entries=24, show_spinner="Computing the exact liquidity backstop…")
@@ -126,38 +139,45 @@ def cached_backstop(stress_json: str):
     return liquidity_backstop(Scenario.model_validate_json(stress_json))
 
 
-def build_plans(specs: dict, horizon: int, exclude: tuple[str, ...] = ()) -> dict:
-    """Intervention 'plans' that follow a moving disruption (see cyberliquidity.analysis)."""
-    plans = {}
-    if "backup_route" in specs and "backup_route" not in exclude:
-        b = specs["backup_route"]
-        plans["backup_route"] = lambda s, d, b=b: make_backup(b["primary"], b["backup"],
-                                                             min(d.start_hour + b["delay"], horizon - 1), id="backup")
-    if "liquidity_buffer" in specs and "liquidity_buffer" not in exclude:
-        b = specs["liquidity_buffer"]
-        plans["liquidity_buffer"] = lambda s, d, b=b: make_buffer(b["participants"], b["amount"], b["funding_hour"], id="buffer")
-    if "credit_line" in specs and "credit_line" not in exclude:
-        c = specs["credit_line"]
-        plans["credit_line"] = lambda s, d, c=c: make_credit_line(c["participants"], c["limit"], c["from"], id="credit_line")
-    if "faster_recovery" in specs and "faster_recovery" not in exclude:
-        f = specs["faster_recovery"]
-        plans["faster_recovery"] = lambda s, d, f=f: make_faster_recovery(d.id, f["reduction"], id="faster_recovery")
-    if "offsetting" in specs and "offsetting" not in exclude:
-        o = specs["offsetting"]
-        plans["offsetting"] = lambda s, d, o=o: make_offsetting(o["from"], id="offsetting")
-    if "priority_reserve" in specs and "priority_reserve" not in exclude:
-        r = specs["priority_reserve"]
-        plans["priority_reserve"] = lambda s, d, r=r: make_reserve(r["participants"], r["priority"], r["lookahead"],
-                                                                   r["from"], id="reserve")
-    return plans
+def build_plans(specs: dict, horizon: int, exclude: tuple[str, ...] = (), anchor: str | None = None) -> dict:
+    """The sidebar's responses as plans that follow a moved outage (cyberliquidity.analysis.AnchoredPlan).
+
+    A plan follows the disruption ``anchor`` (run B's first disruption) when the robustness check moves the outages:
+    the backup keeps its activation delay after that outage starts, the faster recovery shortens that outage. In
+    the configured case each plan builds exactly the intervention of the comparison (same parameters and id).
+    """
+    makers = {
+        "backup_route": lambda b, d: make_backup(b["primary"], b["backup"], min(max(0, d.start_hour + b["delay"]), horizon - 1),
+                                                 id=b["id"]),
+        "liquidity_buffer": lambda b, d: make_buffer(b["participants"], b["amount"], b["funding_hour"], id=b["id"]),
+        "credit_line": lambda c, d: make_credit_line(c["participants"], c["limit"], c["from"], id=c["id"]),
+        "faster_recovery": lambda f, d: make_faster_recovery(d.id, f["reduction"], id=f["id"]),
+        "offsetting": lambda o, d: make_offsetting(o["from"], id=o["id"]),
+        "priority_reserve": lambda r, d: make_reserve(r["participants"], r["priority"], r["lookahead"], r["from"], id=r["id"]),
+    }
+    return {kind: AnchoredPlan(lambda s, d, make=make, spec=specs[kind]: make(spec, d), anchor=anchor)
+            for kind, make in makers.items() if kind in specs and kind not in exclude}
 
 
-@st.cache_data(max_entries=24, show_spinner="Re-running every intervention under changed assumptions…")
-def cached_robustness(base_json: str, disruptions_json: str, specs_json: str, metric: str) -> dict:
+@st.cache_data(max_entries=24, show_spinner="Re-running every option under changed assumptions…")
+def cached_robustness(base_json: str, disruptions_json: str, specs_json: str, metric: str, joint: bool = False,
+                      anchor: str | None = None, fixed_json: str = "[]") -> dict:
     base = Scenario.model_validate_json(base_json)
     ds = [Disruption.model_validate(x) for x in json.loads(disruptions_json)]
-    plans = build_plans(json.loads(specs_json), base.horizon_hours)
-    return robustness(base, ds, plans, metric=metric, labels={k: INTERVENTION_LABELS[k] for k in plans})
+    plans = build_plans(json.loads(specs_json), base.horizon_hours, anchor=anchor)
+    return robustness(base, ds, plans, metric=metric, labels={k: INTERVENTION_LABELS[k] for k in plans}, joint=joint,
+                      fixed=_interventions(fixed_json))
+
+
+@st.cache_data(max_entries=12, show_spinner="Re-running the same payments with a longer observation window…")
+def cached_window(stress_json: str, interventions_json: str, extra_hours: int, exact: bool) -> dict:
+    """The same payment cohort observed for ``extra_hours`` longer (variants.observation_window)."""
+    stressed = Scenario.model_validate_json(stress_json)
+    longer = observation_window(stressed, stressed.horizon_hours + extra_hours)
+    result = compare(longer, _interventions(interventions_json), exact=exact)
+    return {"horizon": longer.horizon_hours, "summaries": result.summaries, "labels": result.labels,
+            "outcomes": {k: {oid: (o.status.value, o.settled_hour) for oid, o in r.outcomes.items()}
+                         for k, r in result.runs.items()}}
 
 
 @st.cache_data(max_entries=24, show_spinner="Running every service through the same outage…")
@@ -221,10 +241,13 @@ with st.sidebar:
             st.stop()
         scenario_data: bytes | str = upload.getvalue()
         source = "The uploaded file"
+        # Uploads are identified by their content, so two different files never share edits or settings.
+        origin = "upload-" + hashlib.sha256(scenario_data).hexdigest()[:16]
     else:
         scenario_data = (SCENARIO_DIR / choice).read_bytes()
         source = "This scenario file"
-    edit_key = f"edited:{choice}"
+        origin = choice
+    edit_key = f"edited:{origin}"
     edited_now = edit_key in st.session_state
     if edited_now:
         scenario_data = st.session_state[edit_key]
@@ -246,7 +269,8 @@ except ScenarioInputError as problem:
 cur = scenario.currency
 names = scenario.names()
 H = scenario.horizon_hours
-sid = scenario.id
+sid = scenario.id  # for file names
+ns = scenario.id if choice != UPLOAD else origin  # widget keys: per built-in scenario, or per upload content
 services = scenario.services_by_id()
 op_model = OperationalModel(scenario)
 service_ids = [s.id for s in scenario.services]
@@ -258,18 +282,10 @@ def money(minor: int | None) -> str:
     return "–" if minor is None else cur.format(minor)
 
 
-def fmt(value, kind: str) -> str:
-    if value is None:
-        return "–"
-    if kind == "money":
-        return cur.format(value)
-    if kind == "money_hours":
-        return f"{cur.format(value)}·h"
-    if kind == "hours":
-        return f"{value:.2f}" if isinstance(value, float) else str(value)
-    if isinstance(value, int):
-        return f"{value:,}"
-    return str(value)
+def fmt(value, key: str, unit: bool = False) -> str:
+    """A metric's value in its own unit, from the one registry (cyberliquidity.metrics): money and value × hours
+    always carry their unit; counts and hours only with ``unit=True`` (in tables the row or column names it)."""
+    return "–" if value is None else metric_def(key).format(value, cur, unit=unit)
 
 
 def compact(minor: int, signed: bool = False, unit: bool = True) -> str:
@@ -293,18 +309,59 @@ def metric(where, label: str, value, **kwargs) -> None:
     where.metric(label, value, **kwargs)
 
 
+def decision_tile(where, label: str, value: str, note: str = "", help: str | None = None) -> None:
+    """A bordered tile for the Overview's decision row. Unlike ``st.metric``, whose value is cut off when it is
+    longer than the tile is wide, the value wraps, so a response or an assumption is always readable in full."""
+    with where.container(border=True, height="stretch"):
+        st.caption(label, help=help)
+        st.subheader(value, anchor=False)
+        if note:
+            st.caption(note)
+
+
 def service_label(x: str) -> str:
     return f"{names[x]} ({services[x].kind.value.replace('_', ' ')})"
 
 
-def lab_value(key: str, default):
-    """Widget kwargs that set a default only on first render (avoids Session State conflicts)."""
-    return {} if key in st.session_state else {"value": default}
-
-
 def first(key: str, **defaults):
-    """Like lab_value, for any default keyword (index=..., value=...)."""
+    """Widget kwargs that set a default only on first render (index=..., value=...; avoids Session State conflicts)."""
     return {} if key in st.session_state else defaults
+
+
+def scaled(minor: int, pct: float) -> int:
+    """``minor * pct / 100`` rounded half away from zero, the rule ``Currency.to_minor`` uses."""
+    return int((Decimal(minor) * Decimal(str(pct)) / 100).quantize(Decimal(1), rounding=ROUND_HALF_UP))
+
+
+def slider(label: str, lo: int, hi: int, value: int, key: str, where=None, **kwargs) -> int:
+    """An integer slider that also works when only one value is possible (a one-hour scenario has a single start
+    hour) and never starts outside its range (for example a value kept from an earlier file). The default is
+    set on first render only, like ``first``."""
+    where = where or st
+    value = min(max(int(value), lo), hi)
+    if hi <= lo:
+        st.session_state.pop(key, None)
+        where.caption(f"{label}: **{lo}** (the only possible value in this scenario)")
+        return lo
+    if key in st.session_state:
+        current = st.session_state[key]
+        if isinstance(current, bool) or not isinstance(current, (int, float)) or not lo <= current <= hi:
+            st.session_state[key] = value
+        return where.slider(label, lo, hi, key=key, **kwargs)
+    return where.slider(label, lo, hi, value, key=key, **kwargs)
+
+
+def _params(d: Disruption) -> tuple:
+    """What a disruption does (its description aside); the ramp capacity matters only with a ramp."""
+    return (d.service, d.start_hour, d.duration_hours, d.severity_pct, d.recovery_hours,
+            d.recovery_capacity_pct if d.recovery_hours else None)
+
+
+def configured_disruption(did: str, svc: str, begin: int, hours: int, lost: int, ramp_h: int, ramp_pct: int,
+                          original: Disruption | None) -> Disruption:
+    """The disruption the sidebar describes; the file's own object when nothing was changed (so B is exact)."""
+    d = make_disruption(svc, begin, hours, lost, ramp_h, ramp_pct, id=did, description="Configured in the app")
+    return original if original is not None and _params(original) == _params(d) else d
 
 
 # --------------------------------------------------------------- disruption
@@ -313,36 +370,111 @@ d0 = scenario.disruptions[0] if scenario.disruptions else None
 default_service = d0.service if d0 else next((s.id for s in scenario.services if s.kind.value == "payment_provider"), service_ids[0])
 
 with st.sidebar:
-    st.subheader("2 · Disruption (run B)", anchor=False,
-                 help="What goes wrong. Run A is the same scenario with nothing going wrong.")
-    service = st.selectbox("Service that fails", service_ids, index=service_ids.index(default_service),
-                           format_func=service_label, key=f"{sid}:service")
-    start = st.slider("Outage start (hour)", 0, H - 1, d0.start_hour if d0 else min(8, H - 1), key=f"{sid}:start")
-    duration = st.slider("Outage duration (hours)", 1, H, d0.duration_hours if d0 and d0.duration_hours else min(12, H), key=f"{sid}:duration")
-    severity = st.slider("Capacity lost (%)", 10, 100, d0.severity_pct if d0 else 100, step=5,
-                         key=f"{sid}:severity", help="100 % means completely unavailable. Lower values leave a slower service with less shared capacity.")
-    with st.expander("Recovery ramp"):
-        recovery_hours = st.slider("Degraded hours after the outage", 0, 24, d0.recovery_hours if d0 else 0, key=f"{sid}:rech")
-        recovery_pct = st.slider("Capacity during the ramp (%)", 10, 90, d0.recovery_capacity_pct if d0 else 50, step=5, key=f"{sid}:recp")
-    extra_disruptions = []
-    with st.expander("More disruptions at once"):
-        n_extra = int(st.number_input("Additional disruptions at the same time", 0, 2, 0, key=f"{sid}:n_extra",
-                                      help="For example a second cloud region or a provider failing during the first outage."))
-        for i in range(n_extra):
-            others = [x for x in service_ids if x != service]
-            st.markdown(f"**D{i + 2}**")
-            svc_i = st.selectbox("Service", others, index=min(i, len(others) - 1), format_func=service_label, key=f"{sid}:x{i}:svc")
-            start_i = st.slider("Start (hour)", 0, H - 1, start, key=f"{sid}:x{i}:start")
-            dur_i = st.slider("Duration (h)", 1, H, duration, key=f"{sid}:x{i}:dur")
-            sev_i = st.slider("Capacity lost (%)", 10, 100, 100, step=5, key=f"{sid}:x{i}:sev")
-            extra_disruptions.append(make_disruption(svc_i, start_i, dur_i, sev_i, id=f"D{i + 2}",
-                                                     description="Concurrent disruption configured in the app"))
+    mode = st.radio(
+        "Use this file to", list(MODES), format_func=MODES.get, key=f"{ns}:mode",
+        **first(f"{ns}:mode", index=0 if choice == UPLOAD else 1),
+        help="**Replay** simulates the file exactly as written, with every disruption and every intervention it "
+             "applies, so run B reproduces `cyberliquidity run <file>` and its results digest. **Build a comparison** "
+             "keeps the file's network and payments, lets you change the disruption, and compares each response on "
+             "its own against the same stressed run B. Every change to the file is listed.")
 
-disruption_id = d0.id if d0 else "D1"
-disruption = make_disruption(service, start, duration, severity, recovery_hours, recovery_pct, id=disruption_id,
-                             description="Configured in the app")
-all_disruptions = (disruption, *extra_disruptions)
-stress_base = replace(scenario, disruptions=all_disruptions, interventions=())
+transformations: list[str] = []  # how run B differs from the file (empty in replay mode)
+if mode == REPLAY:
+    with st.sidebar:
+        st.subheader("2 · Disruption (run B, as in the file)", anchor=False,
+                     help="Replay mode simulates the file exactly. Choose “Build a comparison from it” to change it.")
+        if scenario.disruptions:
+            st.markdown("\n".join(f"- **{d.id}:** {disruption_phrase(d, names)}" for d in scenario.disruptions))
+        else:
+            st.caption("The file has no disruption, so run B is the same as baseline A.")
+        if scenario.interventions:
+            st.markdown("**Applied in the file** (part of run B):\n" + "\n".join(
+                f"- {INTERVENTION_LABELS[iv.type]} `{iv.id}`" for iv in scenario.interventions))
+    service = default_service
+    start = d0.start_hour if d0 else min(8, H - 1)
+    duration = d0.duration_hours if d0 and d0.duration_hours else min(12, H)
+    severity = d0.severity_pct if d0 else 100
+    recovery_hours = d0.recovery_hours if d0 else 0
+    recovery_pct = d0.recovery_capacity_pct if d0 else 50
+    disruption = d0
+    extra_disruptions = list(scenario.disruptions[1:])
+    all_disruptions = tuple(scenario.disruptions)
+    stress_base = scenario
+else:
+    with st.sidebar:
+        st.subheader("2 · Disruption (run B)", anchor=False,
+                     help="What goes wrong. Run A is the same scenario with nothing going wrong.")
+        service = st.selectbox("Service that fails", service_ids, format_func=service_label, key=f"{ns}:service",
+                               **first(f"{ns}:service", index=service_ids.index(default_service)))
+        start = slider("Outage start (hour)", 0, H - 1, d0.start_hour if d0 else min(8, H - 1), f"{ns}:start")
+        duration = slider("Outage duration (hours)", 1, H, d0.duration_hours if d0 and d0.duration_hours else min(12, H),
+                          f"{ns}:duration")
+        sev0 = d0.severity_pct if d0 else 100
+        severity = slider("Capacity lost (%)", min(10, sev0), 100, sev0, f"{ns}:severity", step=5 if sev0 % 5 == 0 else 1,
+                          help="100 % means completely unavailable. Lower values leave a slower service with less shared capacity.")
+        with st.expander("Recovery ramp"):
+            rh0 = d0.recovery_hours if d0 else 0
+            recovery_hours = slider("Degraded hours after the outage", 0, max(24, rh0), rh0, f"{ns}:rech")
+            rp0 = d0.recovery_capacity_pct if d0 else 50
+            recovery_pct = slider("Capacity during the ramp (%)", min(10, rp0), max(90, rp0), rp0, f"{ns}:recp",
+                                  step=5 if rp0 % 5 == 0 else 1)
+        file_extra = list(scenario.disruptions[1:])
+        max_extra = min(5, max(2, len(file_extra)))
+        extra_disruptions = []
+        with st.expander("More disruptions at once", expanded=bool(file_extra)):
+            n_extra = int(st.number_input("Additional disruptions at the same time", 0, max_extra, key=f"{ns}:n_extra",
+                                          **first(f"{ns}:n_extra", value=min(len(file_extra), max_extra)),
+                                          help="For example a second cloud region or a provider failing during the "
+                                               "first outage. Disruptions in the file are filled in here."))
+            taken = {d0.id if d0 else "D1"} | {d.id for d in file_extra}
+            for i in range(n_extra):
+                fd = file_extra[i] if i < len(file_extra) else None
+                if fd is not None:
+                    did = fd.id
+                else:
+                    did = next(f"D{j}" for j in range(2, 100) if f"D{j}" not in taken)
+                    taken.add(did)
+                st.markdown(f"**{did}**")
+                others = [x for x in service_ids if x != service] or service_ids
+                svc_default = fd.service if fd else others[min(i, len(others) - 1)]
+                svc_i = st.selectbox("Service", service_ids, format_func=service_label, key=f"{ns}:x{i}:svc",
+                                     **first(f"{ns}:x{i}:svc", index=service_ids.index(svc_default)))
+                start_i = slider("Start (hour)", 0, H - 1, fd.start_hour if fd else start, f"{ns}:x{i}:start")
+                dur_i = slider("Duration (h)", 1, H, fd.duration_hours if fd and fd.duration_hours else duration,
+                               f"{ns}:x{i}:dur")
+                sev_d = fd.severity_pct if fd else 100
+                sev_i = slider("Capacity lost (%)", min(10, sev_d), 100, sev_d, f"{ns}:x{i}:sev", step=5 if sev_d % 5 == 0 else 1)
+                rh_d = fd.recovery_hours if fd else 0
+                rech_i = slider("Degraded hours after it", 0, max(24, rh_d), rh_d, f"{ns}:x{i}:rech")
+                rp_d = fd.recovery_capacity_pct if fd else 50
+                recp_i = (slider("Capacity during its ramp (%)", min(10, rp_d), max(90, rp_d), rp_d, f"{ns}:x{i}:recp",
+                                 step=5 if rp_d % 5 == 0 else 1) if rech_i else rp_d)
+                extra_disruptions.append(configured_disruption(did, svc_i, start_i, dur_i, sev_i, rech_i, recp_i, fd))
+    disruption = configured_disruption(d0.id if d0 else "D1", service, start, duration, severity, recovery_hours,
+                                       recovery_pct, d0)
+    all_disruptions = (disruption, *extra_disruptions)
+    stress_base = replace(scenario, disruptions=all_disruptions, interventions=())
+    file_disruptions = {d.id: d for d in scenario.disruptions}
+    for d in all_disruptions:
+        original = file_disruptions.get(d.id)
+        if original is None:
+            transformations.append(f"Added disruption {d.id}: {disruption_phrase(d, names)}.")
+        elif original is not d:
+            transformations.append(f"Changed disruption {d.id}: the file has {disruption_phrase(original, names)}; run B "
+                                   f"uses {disruption_phrase(d, names)}.")
+    kept = {d.id for d in all_disruptions}
+    transformations += [f"Left out disruption {d.id}: {disruption_phrase(d, names)}." for d in scenario.disruptions
+                        if d.id not in kept]
+    if scenario.interventions:
+        transformations.append(
+            f"Removed the {len(scenario.interventions)} intervention(s) the file applies ("
+            + ", ".join(f"`{iv.id}`" for iv in scenario.interventions)
+            + "), so that each response is compared on its own against the same run B.")
+    if transformations:
+        with st.sidebar.expander(f"Changes from the file ({len(transformations)})", icon=":material/difference:"):
+            st.markdown("\n".join(f"- {t}" for t in transformations))  # ids and names are plain text (models.Id/Name)
+            st.caption("Choose “Replay this file exactly” to simulate the file as written.")
+
 stress_json = scenario_json(stress_base)
 
 # ------------------------------------------------------------- interventions
@@ -350,7 +482,7 @@ stress_json = scenario_json(stress_base)
 candidates = {}
 for iv in scenario.candidate_interventions:
     candidates.setdefault(iv.type, iv)
-suggestion = suggest_backup(stress_base, disruption)
+suggestion = suggest_backup(stress_base, disruption) if disruption is not None else None
 down_everywhere = set()
 for d in all_disruptions:
     down_everywhere.update(op_model.failure_footprint(d.service, d.severity_pct)["unavailable_services"])
@@ -358,20 +490,22 @@ for d in all_disruptions:
 with st.sidebar:
     st.subheader("3 · Response (run C)", anchor=False,
                  help="What could be done about it. Each response is added to run B on its own.")
-    chosen_kind = st.radio("Response shown as run C", KINDS, format_func=INTERVENTION_LABELS.get, key=f"{sid}:kind")
+    chosen_kind = st.radio("Response shown as run C", KINDS, format_func=INTERVENTION_LABELS.get, key=f"{ns}:kind")
     st.caption("All six are compared on **Interventions & evidence**, each against the same stressed run B.")
 
     with st.expander("Backup payment provider", expanded=chosen_kind == "backup_route"):
         cand = candidates.get("backup_route")
-        default_primary = list(suggestion.primary_routes) or (list(cand.primary_routes) if cand else route_ids[:1])
+        default_primary = ((list(suggestion.primary_routes) if suggestion else [])
+                           or (list(cand.primary_routes) if cand else route_ids[:1]))
         primary = st.multiselect("Primary routes allowed to reroute", route_ids, default=default_primary,
-                                 format_func=names.get, key=f"{sid}:{service}:{severity}:primary")
+                                 format_func=names.get, key=f"{ns}:{service}:{severity}:primary")
         backup_options = [r for r in route_ids if r not in primary] or route_ids
-        default_backup = suggestion.backup_route if suggestion.backup_route in backup_options else backup_options[0]
+        default_backup = (suggestion.backup_route if suggestion and suggestion.backup_route in backup_options
+                          else backup_options[0])
         backup_route = st.selectbox("Backup route", backup_options, index=backup_options.index(default_backup),
-                                    format_func=names.get, key=f"{sid}:{service}:{'|'.join(primary)}:backup")
+                                    format_func=names.get, key=f"{ns}:{service}:{'|'.join(primary)}:backup")
         default_delay = max(0, cand.active_from_hour - d0.start_hour) if cand and d0 else 3
-        activation_delay = st.slider("Activation delay after outage start (h)", 0, 24, min(default_delay, 24), key=f"{sid}:delay")
+        activation_delay = slider("Activation delay after outage start (h)", 0, 24, min(default_delay, 24), f"{ns}:delay")
         active_from = min(start + activation_delay, H - 1)
         st.caption(f"Backup usable from hour {active_from}. It keeps its own dependencies and shared capacity.")
         common = sorted({x for p in primary for x in op_model.common_mode_failures(p, backup_route)})
@@ -391,41 +525,42 @@ with st.sidebar:
 
     with st.expander("Liquidity buffer (pre-funded)", expanded=chosen_kind == "liquidity_buffer"):
         buffer_parts = st.multiselect("Participants funded", participant_ids, default=default_parts,
-                                      format_func=names.get, key=f"{sid}:buffer_parts")
+                                      format_func=names.get, key=f"{ns}:buffer_parts")
         buffer_amount = st.number_input(f"Amount per participant ({cur.code})", min_value=0.0, value=float(default_amount),
-                                        step=step, key=f"{sid}:buffer_amount")
-        funding_hour = st.slider("Funding hour", 0, H - 1, buffer_cand.funding_hour if buffer_cand else 0, key=f"{sid}:funding_hour")
+                                        step=step, key=f"{ns}:buffer_amount")
+        funding_hour = slider("Funding hour", 0, H - 1, buffer_cand.funding_hour if buffer_cand else 0, f"{ns}:funding_hour")
         st.caption("Paid in full at the funding hour; recorded as explicit intervention funding from outside the boundary.")
 
     with st.expander("Committed credit line (on demand)", expanded=chosen_kind == "credit_line"):
         credit_cand = candidates.get("credit_line")
         credit_parts = st.multiselect("Participants with a facility", participant_ids,
                                       default=[f.participant for f in credit_cand.facilities] if credit_cand else default_parts,
-                                      format_func=names.get, key=f"{sid}:credit_parts")
+                                      format_func=names.get, key=f"{ns}:credit_parts")
         credit_limit = st.number_input(f"Limit per participant ({cur.code})", min_value=0.0,
                                        value=float(cur.to_major(credit_cand.facilities[0].limit)) if credit_cand else float(default_amount),
-                                       step=step, key=f"{sid}:credit_limit")
-        credit_from = st.slider("Available from hour", 0, H - 1, credit_cand.available_from_hour if credit_cand else 0,
-                                key=f"{sid}:credit_from")
+                                       step=step, key=f"{ns}:credit_limit")
+        credit_from = slider("Available from hour", 0, H - 1, credit_cand.available_from_hour if credit_cand else 0,
+                             f"{ns}:credit_from")
         st.caption("Drawn only when a payment would otherwise fail for lack of cash; end-of-hour cash repays it. In this "
                    "model it settles exactly like a pre-funded buffer of the same size from the same hour, but only "
                    "the liquidity actually needed is drawn.")
 
     with st.expander("Faster service recovery", expanded=chosen_kind == "faster_recovery"):
         cand = candidates.get("faster_recovery")
-        if duration > 1:
-            default_cut = min(cand.duration_reduction_hours if cand else max(1, duration // 2), duration)
-            reduction = st.slider("Outage shortened by (h)", 1, duration, default_cut, key=f"{sid}:reduction")
+        outage_hours = disruption.duration_hours if disruption is not None else 0
+        reduction = 0
+        if outage_hours:
+            default_cut = min(cand.duration_reduction_hours if cand else max(1, outage_hours // 2), outage_hours)
+            reduction = slider("Outage shortened by (h)", 1, outage_hours, default_cut, f"{ns}:reduction")
+            st.caption(f"{disruption.id} lasts {outage_hours - reduction} h instead of {outage_hours} h; nothing else "
+                       "changes." + (" Concurrent disruptions keep their duration." if extra_disruptions else ""))
         else:
-            reduction = 1
-            st.caption("Outage shortened by 1 h (the whole outage).")
-        st.caption(f"{disruption_id} lasts {duration - reduction} h instead of {duration} h; nothing else changes."
-                   + (" Concurrent disruptions keep their duration." if extra_disruptions else ""))
+            st.caption("Not available: run B has no outage to shorten.")
 
     with st.expander("Multilateral offsetting (gridlock resolution)", expanded=chosen_kind == "offsetting"):
         offset_cand = candidates.get("offsetting")
-        offset_from = st.slider("Active from hour", 0, H - 1, offset_cand.active_from_hour if offset_cand else 0,
-                                key=f"{sid}:offset_from")
+        offset_from = slider("Active from hour", 0, H - 1, offset_cand.active_from_hour if offset_cand else 0,
+                             f"{ns}:offset_from")
         st.caption("Every hour the payment system looks for queued payments that can settle together because each "
                    "participant's net outflow over the set is covered. Cash moves net through a clearing account. It "
                    "adds no money and cannot use a route that is down: it only helps where payments wait for each other.")
@@ -435,16 +570,16 @@ with st.sidebar:
         reserve_default = (list(reserve_cand.participants) if reserve_cand and reserve_cand.participants is not None
                            else participant_ids)
         reserve_parts = st.multiselect("Participants applying the rule", participant_ids, default=reserve_default,
-                                       format_func=names.get, key=f"{sid}:reserve_parts")
-        reserve_priority = st.slider("Protect payments up to priority", 1, 3,
-                                     reserve_cand.protected_priority if reserve_cand else 1, key=f"{sid}:reserve_priority",
-                                     help="1 = only the most urgent payments (in the built-in scenarios: payroll, tax, "
-                                          "loan repayments).")
-        reserve_lookahead = st.slider("Keep cash for protected payments due within (h)", 1, 48,
-                                      min(reserve_cand.lookahead_hours if reserve_cand else 24, 48),
-                                      key=f"{sid}:reserve_lookahead")
-        reserve_from = st.slider("Rule applies from hour", 0, H - 1, reserve_cand.active_from_hour if reserve_cand else 0,
-                                 key=f"{sid}:reserve_from")
+                                       format_func=names.get, key=f"{ns}:reserve_parts")
+        rp_default = reserve_cand.protected_priority if reserve_cand else 1
+        reserve_priority = slider("Protect payments up to priority", 1, max(3, rp_default), rp_default,
+                                  f"{ns}:reserve_priority",
+                                  help="1 = only the most urgent payments (in the built-in scenarios: payroll, tax, "
+                                       "loan repayments).")
+        reserve_lookahead = slider("Keep cash for protected payments due within (h)", 1, 48,
+                                   min(reserve_cand.lookahead_hours if reserve_cand else 24, 48), f"{ns}:reserve_lookahead")
+        reserve_from = slider("Rule applies from hour", 0, H - 1, reserve_cand.active_from_hour if reserve_cand else 0,
+                              f"{ns}:reserve_from")
         st.caption("A routine payment is released only if the cash left afterwards (plus any undrawn credit) still covers "
                    "the participant's protected payments due soon. It adds no money; it decides which payments wait, "
                    "and the payments it holds back are other participants' incoming money.")
@@ -462,32 +597,59 @@ if buffer_parts and cur.to_minor(buffer_amount) > 0:
     interventions["liquidity_buffer"] = make_buffer(buffer_parts, cur.to_minor(buffer_amount), funding_hour, id="buffer")
 if credit_parts and cur.to_minor(credit_limit) > 0:
     interventions["credit_line"] = make_credit_line(credit_parts, cur.to_minor(credit_limit), credit_from, id="credit_line")
-interventions["faster_recovery"] = make_faster_recovery(disruption.id, reduction, id="faster_recovery")
+if reduction:
+    interventions["faster_recovery"] = make_faster_recovery(disruption.id, reduction, id="faster_recovery")
 interventions["offsetting"] = make_offsetting(offset_from, id="offsetting")
 if reserve_parts:
     covered = None if set(reserve_parts) == set(participant_ids) else sorted(reserve_parts)
     interventions["priority_reserve"] = make_reserve(covered, reserve_priority, reserve_lookahead, reserve_from, id="reserve")
+
+# Replay mode adds each response on top of what the file already applies; a response that cannot be combined with
+# it (two offsetting rules, a second faster recovery of the same outage, ...) is not compared, and says why.
+not_compared: dict[str, str] = {}
+if mode == REPLAY and scenario.interventions:
+    applied_ids = {iv.id for iv in scenario.interventions}
+    for kind, iv in list(interventions.items()):
+        if iv.id in applied_ids:
+            iv = interventions[kind] = iv.model_copy(update={"id": f"app_{iv.id}"})
+        try:
+            with_intervention(stress_base, iv)
+        except ValidationError as exc:
+            not_compared[kind] = plain((friendly_errors(exc) or ["it conflicts with the file's interventions"])[0])
+            del interventions[kind]
 interventions_json = json.dumps([iv.model_dump(mode="json") for iv in interventions.values()], sort_keys=True)
 
-# The same interventions as "plans" that follow a moved outage (Stress lab and robustness check).
-plan_specs: dict = {"faster_recovery": {"reduction": reduction}, "offsetting": {"from": offset_from}}
-if primary:
-    plan_specs["backup_route"] = {"primary": primary, "backup": backup_route, "delay": activation_delay}
+# The same interventions as "plans" that follow a moved outage (Stress lab and robustness check). Each spec carries
+# the intervention's id, so in the configured case a plan builds exactly the intervention compared above.
+plan_specs: dict = {}
+if "backup_route" in interventions:
+    plan_specs["backup_route"] = {"primary": primary, "backup": backup_route, "delay": activation_delay,
+                                  "id": interventions["backup_route"].id}
 if "liquidity_buffer" in interventions:
-    plan_specs["liquidity_buffer"] = {"participants": buffer_parts, "amount": cur.to_minor(buffer_amount), "funding_hour": funding_hour}
+    plan_specs["liquidity_buffer"] = {"participants": buffer_parts, "amount": cur.to_minor(buffer_amount),
+                                      "funding_hour": funding_hour, "id": interventions["liquidity_buffer"].id}
 if "credit_line" in interventions:
-    plan_specs["credit_line"] = {"participants": credit_parts, "limit": cur.to_minor(credit_limit), "from": credit_from}
+    plan_specs["credit_line"] = {"participants": credit_parts, "limit": cur.to_minor(credit_limit), "from": credit_from,
+                                 "id": interventions["credit_line"].id}
+if "faster_recovery" in interventions:
+    plan_specs["faster_recovery"] = {"reduction": reduction, "id": interventions["faster_recovery"].id}
+if "offsetting" in interventions:
+    plan_specs["offsetting"] = {"from": offset_from, "id": interventions["offsetting"].id}
 if "priority_reserve" in interventions:
     plan_specs["priority_reserve"] = {"participants": interventions["priority_reserve"].participants,
-                                      "priority": reserve_priority, "lookahead": reserve_lookahead, "from": reserve_from}
+                                      "priority": reserve_priority, "lookahead": reserve_lookahead, "from": reserve_from,
+                                      "id": interventions["priority_reserve"].id}
 specs_json = json.dumps(plan_specs, sort_keys=True)
-base_json = scenario_json(replace(scenario, disruptions=(), interventions=()))
+base_json = scenario_json(replace(scenario, disruptions=(), interventions=()))  # Stress lab: the network, nothing else
 disruptions_json = json.dumps([d.model_dump(mode="json") for d in all_disruptions], sort_keys=True)
+exact = mode == REPLAY
+fixed_json = json.dumps([iv.model_dump(mode="json") for iv in (scenario.interventions if exact else ())], sort_keys=True)
 
-comparison = cached_compare(stress_json, interventions_json, pairs)
+comparison = cached_compare(stress_json, interventions_json, pairs, exact)
 runs: dict[str, RunView] = {
     "A": RunView("A", "A · Baseline", "baseline", comparison.runs["A"]),
-    "B": RunView("B", "B · Stress", "stress", comparison.runs["B"]),
+    "B": RunView("B", "B · As in the file" if exact and scenario.interventions else "B · Stress", "stress",
+                 comparison.runs["B"]),
 }
 for kind, iv in interventions.items():
     key = run_key(iv)
@@ -503,27 +665,42 @@ _cascades: dict[str, object] = {}
 
 def cascade_for(key: str):
     if key not in _cascades:
-        _cascades[key] = analyse_cascade(runs[key].result)
+        _cascades[key] = analyse_cascade(runs[key].result, runs["A"].result)  # judged against baseline A
     return _cascades[key]
 
 
-backstop = cached_backstop(stress_json)
-robust = cached_robustness(base_json, disruptions_json, specs_json, rank_metric)
+backstop_problem = ""
+try:
+    backstop = cached_backstop(stress_json)
+except ValueError as exc:  # replay of a file that applies a credit line or a reserve rule: the diagnostic needs neither
+    backstop = None
+    backstop_problem = plain(((friendly_errors(exc) if isinstance(exc, ValidationError) else []) or [str(exc)])[0])
+robust = (cached_robustness(base_json, disruptions_json, specs_json, rank_metric, False,
+                            all_disruptions[0].id, fixed_json) if all_disruptions else None)
 brief = briefing(comparison, rank_metric, cascade=cascade_for("B"), backstop=backstop, robust=robust)
 
-state_word = "unavailable" if severity == 100 else f"degraded to {100 - severity}% capacity"
-footprint = op_model.failure_footprint(service, severity)
-disruption_text = (f"**B:** {names[service]} {state_word} from hour {start} for {duration} h"
-                   + (f", then {recovery_hours} h at {recovery_pct}%" if recovery_hours else "") + ". "
-                   + "Directly affected: "
-                   + (", ".join(names[x] for x in footprint["unavailable_services"] + footprint["degraded_services"]) or "nothing else")
-                   + "; routes: " + (", ".join(names[x] for x in footprint["unavailable_routes"] + footprint["degraded_routes"]) or "none") + "."
-                   + ("".join(f" **Concurrently:** {disruption_phrase(d, names)}." for d in extra_disruptions)))
+if disruption is None:
+    disruption_text = "**B:** no disruption (the file has none), so run B is the same as baseline A."
+else:
+    footprint = op_model.failure_footprint(disruption.service, disruption.severity_pct)
+    disruption_text = (f"**B:** {disruption_phrase(disruption, names)}. Directly affected: "
+                       + (", ".join(names[x] for x in footprint["unavailable_services"] + footprint["degraded_services"])
+                          or "nothing else")
+                       + "; routes: " + (", ".join(names[x] for x in footprint["unavailable_routes"] + footprint["degraded_routes"])
+                                         or "none") + "."
+                       + "".join(f" **Concurrently:** {disruption_phrase(d, names)}." for d in extra_disruptions))
+if exact and scenario.interventions:
+    disruption_text += (" **Also applied, as in the file:** "
+                        + ", ".join(f"{INTERVENTION_LABELS[iv.type].lower()} `{iv.id}`" for iv in scenario.interventions) + ".")
 
 
 def describe_intervention(kind: str) -> str:
     iv = interventions.get(kind)
     if iv is None:
+        if kind in not_compared:
+            return f"**C:** {INTERVENTION_LABELS[kind]} is not compared: {not_compared[kind]}"
+        if kind == "faster_recovery":
+            return "**C:** faster recovery is not available: run B has no outage to shorten."
         return f"**C:** {INTERVENTION_LABELS[kind]} is not configured (empty selection)."
     if kind == "backup_route":
         return (f"**C:** obligations on {', '.join(names[r] for r in iv.primary_routes)} may reroute via "
@@ -540,25 +717,34 @@ def describe_intervention(kind: str) -> str:
         who = "every participant" if iv.participants is None else ", ".join(names[p] for p in iv.participants)
         return (f"**C:** {who} holds back routine payments to keep cash for priority ≤ {iv.protected_priority} payments due "
                 f"within {iv.lookahead_hours} h (from hour {iv.active_from_hour}).")
-    return f"**C:** the outage is {iv.duration_reduction_hours} h shorter ({duration - iv.duration_reduction_hours} h instead of {duration} h)."
+    hours = disruption.duration_hours
+    return (f"**C:** outage {disruption.id} is {iv.duration_reduction_hours} h shorter "
+            f"({hours - iv.duration_reduction_hours} h instead of {hours} h).")
 
 
 def render_export() -> None:
     labels = {k: rv.label for k, rv in runs.items()}
     parameters = {
+        "mode": mode,
+        "source_scenario_digest": scenario_digest(scenario),
+        "changes_from_the_file": transformations,
+        "not_compared": not_compared,
         "disruptions": [d.model_dump(mode="json") for d in all_disruptions],
         "interventions": {k: iv.model_dump(mode="json") for k, iv in interventions.items()},
         "run_c": chosen_kind,
         "pairs": pairs,
     }
-    configuration = [disruption_text, *(describe_intervention(k) for k in KINDS),
+    configuration = [("Exact replay of the file: run B is the file as written." if exact else
+                      "Comparison built from the file" + (": " + " ".join(transformations) if transformations
+                                                          else " without changing it.")),
+                     disruption_text, *(describe_intervention(k) for k in KINDS),
                      f"Settings: queue order `{scenario.settings.ordering}`, liquidity recycling "
                      f"`{scenario.settings.liquidity_recycling}`." + (" Every pair of interventions was also run." if pairs else "")]
     st.download_button(
         "Download briefing report (.html)", icon=":material/description:", on_click="ignore",
         data=lambda: build_report(comparison, runs, [rv.key for rv in abc], brief, cascade_for("B"), backstop,
                                   configuration, KEY_ASSUMPTIONS, rank_metric, robust=robust,
-                                  robust_labels={k: INTERVENTION_LABELS[k] for k in robust["plans"]}),
+                                  robust_labels=robust["labels"] if robust else None),
         file_name=f"cyberliquidity_{sid}_briefing.html", mime="text/html",
         help="One self-contained file to share: the answer, charts, tables, assumptions and reproduction digests. Works offline.",
     )
@@ -587,6 +773,11 @@ with action_col, st.container(horizontal=True, horizontal_alignment="right"):
                     help="Download a shareable report, every run's raw data, or the stressed scenario"):
         render_export()
 badges = [":orange-badge[:material/science: Synthetic data]", f":gray-badge[{H}-hour window]", f":gray-badge[{cur.code}]"]
+if exact:
+    badges.append(":blue-badge[:material/replay: Exact replay of the file]")
+elif transformations:
+    badges.append(f":gray-badge[:material/difference: Comparison built from the file · {len(transformations)} "
+                  f"change{'s' if len(transformations) != 1 else ''}]")
 if edited_now:
     badges.append(":violet-badge[:material/edit_note: Edited in this session]")
 st.markdown(" ".join(badges))
@@ -601,25 +792,73 @@ TAB_NAMES = ["Overview", "Contagion", "Network", "Timeline", "Interventions & ev
 
 # ------------------------------------------------------------------ overview
 
+GROUP_NAMES = {"settlement rules": "settlement rules", "timing": "outage timing", "duration": "outage duration",
+               "liquidity": "opening balances", "capacity": "throughput", "response delivery": "response delivery",
+               "combined": "combined adverse changes"}
+
 with tab_overview, guarded("The Overview tab"):
     with st.expander("New here? How to use this app in four steps", icon=":material/school:"):
         render_quick_start()
+    # Decision first: the four numbers a reader needs, then the explanation, then the detail.
+    A, B = summaries["A"], summaries["B"]
+    cb = cascade_for("B")
+    cbs = cb.summary()
+    decision = st.columns(4)
+    worse, pre = cbs["worse_count"], cbs["pre_existing_count"]
+    decision_tile(decision[0], "Payments delayed", f"{B['delayed_count']} of {B['obligations_count']}",
+                  f"{worse} later than without the disruption" + (f"; {pre} pre-existing" if pre else ""),
+                  help=f"{money(B['delayed_value'])} settles late or not at all in run B. {worse} of these payments "
+                       f"({money(cbs['worse_value'])}) are later than in baseline A; {pre} "
+                       f"{'is' if pre == 1 else 'are'} at least as late without the disruption (pre-existing).")
+    short_b = cb.cash_short()
+    newly, already = len(cbs["newly_cash_short_participants"]), len(cbs["cash_short_in_baseline_participants"])
+    decision_tile(decision[1], "Participants short of cash", f"{len(short_b)}",
+                  f"{newly} only with the disruption" + (f"; {already} also without it" if already else ""),
+                  help=f"Ran short of cash at the end of at least one hour in run B. {already} of them "
+                       f"{'is' if already == 1 else 'are'} short without the disruption too (pre-existing underfunding).")
+    leader = robust.get("configured_leader") if robust else None
+    ranked = comparison.ranking(rank_metric)
+    top = ranked[0] if ranked else None
+    if top and top["reduction"] and top["reduction"] > 0:
+        decision_tile(decision[2], "Best tested response", plain(runs[top["run"]].label.replace("C · ", "")),
+                      f"{metric_def(rank_metric).short}: −{top['reduction_pct']:.0f}% against run B",
+                      help="The response that reduces the ranking metric most in this run, against run B. A property "
+                           "of this scenario and its assumptions, not a recommendation.")
+    else:
+        decision_tile(decision[2], "Best tested response", "None helps",
+                      f"No tested response reduces {metric_def(rank_metric).phrase}",
+                      help="No tested response reduces the ranking metric in this run, so doing nothing is as good as "
+                           "any.")
+    if robust and leader:
+        groups = robust["groups_that_change_the_answer"]
+        decision_tile(decision[3], "What changes the answer",
+                      ", ".join(GROUP_NAMES.get(g, g) for g in groups).capitalize() if groups else "None tested",
+                      f"Of {len(robust['variants'])} variants tested; see Interventions & evidence",
+                      help=(f"Groups of assumption variants in which {robust['labels'][leader]} is no longer best or "
+                            f"within {robust['materiality'] * 100:.0f}% of the best."
+                            if groups else f"{robust['labels'][leader]} stays best, or within "
+                                           f"{robust['materiality'] * 100:.0f}%, in every one of the "
+                                           f"{len(robust['variants'])} variants tested. Untested changes may still "
+                                           "matter."))
+    else:
+        decision_tile(decision[3], "What changes the answer", "–", "Nothing to compare",
+                      help="Nothing to compare: no tested response helps, or run B has no disruption.")
+    st.markdown(disruption_text)
     with st.container(border=True):
         st.markdown("#### The answer")
         for paragraph in brief:
             st.markdown(paragraph)
-    s = scenario
-    facts = st.columns(5)
-    metric(facts[0], "Participants", len(s.participants), help="Funded businesses inside the accounting boundary.")
-    metric(facts[1], "Services / routes", f"{len(s.services)} / {len(s.routes)}")
-    metric(facts[2], "Obligations", len(s.obligations))
-    metric(facts[3], f"Scheduled value ({cur.code})", compact(sum(o.amount for o in s.obligations), unit=False),
-                    help=money(sum(o.amount for o in s.obligations)))
-    metric(facts[4], "Horizon", f"{H} h")
-    st.markdown(disruption_text)
-    st.markdown(describe_intervention(chosen_kind))
+    with st.expander("The scenario at a glance"):
+        s = scenario
+        facts = st.columns(5)
+        metric(facts[0], "Participants", len(s.participants), help="Funded businesses inside the accounting boundary.")
+        metric(facts[1], "Services / routes", f"{len(s.services)} / {len(s.routes)}")
+        metric(facts[2], "Obligations", len(s.obligations))
+        metric(facts[3], f"Scheduled value ({cur.code})", compact(sum(o.amount for o in s.obligations), unit=False),
+               help=money(sum(o.amount for o in s.obligations)))
+        metric(facts[4], "Horizon", f"{H} h")
+        st.markdown(describe_intervention(chosen_kind))
 
-    A, B = summaries["A"], summaries["B"]
     C = summaries[c_key] if c_key else None
 
     def tiles(current: dict, reference: dict, tag: str) -> None:
@@ -662,8 +901,8 @@ with tab_overview, guarded("The Overview tab"):
 
     st.markdown("**Baseline vs stress vs intervention**")
     comparison_keys = [rv.key for rv in abc]
-    table = pd.DataFrame([{"Metric": label, **{runs[k].label: fmt(summaries[k].get(key), kind) for k in comparison_keys}}
-                          for key, label, kind in HEADLINE_METRICS])
+    table = pd.DataFrame([{"Metric": label, **{runs[k].label: fmt(summaries[k].get(key), key) for k in comparison_keys}}
+                          for key, label, _ in HEADLINE_METRICS])
     st.dataframe(table, hide_index=True)
 
     with st.expander("Key assumptions (full model note on the last tab)"):
@@ -673,9 +912,13 @@ with tab_overview, guarded("The Overview tab"):
 
 with tab_contagion, guarded("The Contagion tab"):
     st.markdown("#### How far does the disruption travel?")
-    st.caption("Step 0 = payments held up directly by the outage. Step k = payments whose payer had a working route but "
-               "was short of cash while waiting for delayed incoming payments, k such links away from a direct delay. "
-               "Links are recorded blocking relationships, not proofs that one delay alone caused another.")
+    st.caption("Every delayed payment is compared with baseline A: the same payments with no disruption. Only payments "
+               "that are later than in A count as delayed by the disruption, and a mechanism is named only where the "
+               "blocking records in those extra hours show it. Step 0 = held at a service the disruption took down or "
+               "slowed (direct), or waiting for capacity other payments used first (congestion). Step k = the payer "
+               "had a working route but was short of cash while money owed to it was late because of the disruption, "
+               "k such links from a step-0 delay, each checked at the hour it happened. Links are recorded waiting "
+               "relationships, not proofs that one delay alone caused another.")
     cg_options = [k for k in runs if k != "A"]
     cg_key = st.selectbox("Run", cg_options, format_func=lambda k: runs[k].label, key="cg_run")
     cg_result = runs[cg_key].result
@@ -687,22 +930,38 @@ with tab_contagion, guarded("The Contagion tab"):
         short = cg.cash_short()
         indirect = cg.indirectly_affected()
         cols = st.columns(4)
-        metric(cols[0], "Held up directly", cs["direct_count"], help=f"{money(cs['direct_value'])}: the route needed a disrupted service.")
-        metric(cols[1], "Held up by contagion", cs["propagated_count"],
-                       help=f"{money(cs['propagated_value'])}: route worked, payer short of cash while waiting for delayed inflows.")
-        metric(cols[2], "Contagion depth", f"{cs['max_generation'] or 0} step{'s' if (cs['max_generation'] or 0) != 1 else ''}",
-                       help="Longest recorded chain from a direct delay to a delayed payment.")
-        metric(cols[3], "Short of cash", len(short), help=f"{len(indirect)} of them never lost a payment route of their own.")
+        metric(cols[0], "Later than without it", cs["worse_count"],
+               help=f"{money(cs['worse_value'])}. {cs['pre_existing_count']} more delayed payment(s) "
+                    f"({money(cs['pre_existing_value'])}) are at least as late in baseline A: pre-existing.")
+        metric(cols[1], "Held up directly", cs["direct_count"] + cs["congestion_count"],
+               help=f"Direct {cs['direct_count']} ({money(cs['direct_value'])}): every route needed a service the "
+                    f"disruption affected. Congestion {cs['congestion_count']} ({money(cs['congestion_value'])}): capacity "
+                    "used up by other payments.")
+        depth = cs["max_generation"] or 0
+        metric(cols[2], "Held up by contagion", cs["propagated_count"],
+               delta=f"{depth} step{'s' if depth != 1 else ''} deep", delta_color="off", delta_arrow="off",
+               help=f"{money(cs['propagated_value'])}: a working route, but the payer was short of cash while waiting for "
+                    "money the disruption had delayed.")
+        newly, already = len(cs["newly_cash_short_participants"]), len(cs["cash_short_in_baseline_participants"])
+        metric(cols[3], "Short of cash", len(short),
+               delta=f"{newly} only with the disruption", delta_color="off", delta_arrow="off",
+               help=f"{already} of them {'is' if already == 1 else 'are'} short without the disruption too (pre-existing "
+                    f"underfunding). {len(indirect)} never had a payment held at a disrupted service.")
+        if cs["unexplained_count"]:
+            st.caption(f"{cs['unexplained_count']} payment(s) ({money(cs['unexplained_value'])}) are later than in A but no "
+                       "recorded block links them to the disruption (for example because the payment order changed).")
         if indirect:
-            st.markdown("**Reached only through delayed incoming money** (their own routes never failed): "
-                        + ", ".join(names[p] for p in sorted(indirect, key=lambda p: (cg.participants[p].first_cash_short_hour, p))) + ".")
+            st.markdown("**Reached only through money owed to them** (no payment of theirs was held at a disrupted "
+                        "service): " + ", ".join(names[p] for p in sorted(
+                            indirect, key=lambda p: (cg.participants[p].first_cash_short_hour or 0, p))) + ".")
         st.markdown("**Contagion map**")
         st.graphviz_chart(network.cascade_dot(cg, cg_result, pal))
-        st.caption("Top to bottom: the disruption (box), payers whose payments it blocked directly (dashed arrows), and "
-                   "every delayed payment from payer to recipient, labelled value · count (arrow width ∝ value; hover an "
-                   "arrow for details). Violet arrows were held up by the outage; green arrows by the payer's cash "
-                   f"shortfall. Amber outlines mark participants that ran short of cash. {STATUS_ICON['degraded']} short of "
-                   f"cash · {STATUS_ICON['unavailable']} route-blocked.")
+        st.caption("Top to bottom: the disruption (box), payers whose payments it held directly (dashed arrows; dotted = "
+                   "waiting for capacity), and every delayed payment from payer to recipient, labelled value · count "
+                   "(arrow width ∝ value; hover an arrow for the evidence and the hour it starts). Violet = direct, pink "
+                   "= congestion, green = contagion, grey = later with no recorded link, light dotted grey = "
+                   "pre-existing (at least as late without the disruption). Amber outlines mark participants that ran "
+                   f"short of cash. {STATUS_ICON['degraded']} short of cash · {STATUS_ICON['unavailable']} held at a route.")
         left, right = st.columns(2)
         with left:
             st.markdown("**Delayed value by step**")
@@ -710,9 +969,10 @@ with tab_contagion, guarded("The Contagion tab"):
         with right:
             st.markdown("**Steps in this run**")
             st.dataframe(pd.DataFrame([{
-                "Step": "unlinked" if g["generation"] is None else str(g["generation"]),
-                "Kind": KIND_LABELS[g["kind"]].split(":")[0], "Payments": g["count"], "Value": money(g["value"]),
-                "Value × hours": fmt(g["value_hours"], "money_hours"),
+                "Step": "–" if g["generation"] is None else str(g["generation"]),
+                "Attribution": ", ".join(KIND_SHORT[k] for k in g["kinds"]), "Payments": g["count"],
+                "Value": money(g["value"]),
+                "Extra value × hours (vs A)": fmt(g["extra_value_hours"], "overdue_value_hours"),
                 "Payers": ", ".join(names.get(p, p) for p in g["payers"]),
             } for g in cg.by_generation]), hide_index=True)
         st.markdown("**Participants**")
@@ -720,23 +980,28 @@ with tab_contagion, guarded("The Contagion tab"):
             "Participant": names[x.participant],
             "Short of cash": f"{STATUS_ICON['degraded']} from hour {x.first_cash_short_hour}" if x.cash_short else "–",
             "Hours short": x.cash_short_hours,
+            "…without the disruption": x.baseline_cash_short_hours if x.cash_short_in_baseline else "–",
             "Largest single shortfall": money(x.largest_shortfall),
-            "Own route ever blocked": "yes" if x.route_blocked else "no",
+            "Held at a disrupted service": "yes" if x.route_blocked_by_disruption else "no",
             "Reached at step": "–" if x.generation is None else str(x.generation),
-            "Delayed out": f"{x.delayed_out_count} · {money(x.delayed_out_value)}",
+            "Delayed out (later than in A)": f"{x.delayed_out_count} ({x.worse_out_count}) · {money(x.delayed_out_value)}",
             "Delayed in": f"{x.delayed_in_count} · {money(x.delayed_in_value)}",
             "Lowest balance": money(x.min_balance),
         } for x in sorted(cg.participants.values(), key=lambda x: (not x.cash_short, x.first_cash_short_hour or 0,
                                                                    -x.delayed_out_value, x.participant))]), hide_index=True)
-        with st.expander("Every delayed obligation with its step and what it waited for"):
+        with st.expander("Every delayed obligation with its attribution and evidence"):
             st.dataframe(pd.DataFrame([{
                 "Obligation": n.obligation_id, "Purpose": n.purpose,
                 "Payer → recipient": f"{names.get(n.payer, n.payer)} → {names.get(n.recipient, n.recipient)}",
-                "Amount": money(n.amount), "Overdue h": n.overdue_hours, "Kind": n.kind,
-                "Step": "–" if n.generation is None else str(n.generation),
-                "Waiting for (overdue inflows)": ", ".join(n.parents),
+                "Amount": money(n.amount), "Overdue h": n.overdue_hours, "…in A": n.baseline_overdue_hours,
+                "Attribution": KIND_SHORT[n.kind], "Step": "–" if n.generation is None else str(n.generation),
+                "Evidence from hour": "–" if n.attributed_from is None else str(n.attributed_from),
+                "Extra hours: disrupted · congestion · cash · waiting":
+                    f"{n.disruption_hours} · {n.congestion_hours} · {n.cash_hours} · {n.waiting_hours}",
+                "Waiting for": ", ".join(n.parents),
                 "Blocked by": ", ".join(names.get(x, x) for x in n.root_services),
-            } for n in sorted(cg.nodes.values(), key=lambda n: (n.generation is None, n.generation or 0, -n.value_hours))]),
+            } for n in sorted(cg.nodes.values(), key=lambda n: (n.generation is None, n.generation or 0,
+                                                                -n.extra_value_hours, n.obligation_id))]),
                 hide_index=True)
 
 # ------------------------------------------------------------------- network
@@ -747,7 +1012,7 @@ with tab_network, guarded("The Network tab"):
                               horizontal=True, key="net_layer")
     net_run = controls[1].selectbox("Run", [k for k in runs if k != "A"] + ["A"], format_func=lambda k: runs[k].label, key="net_run")
     default_hour = summaries["B"]["peak_overdue_hour"] if summaries["B"]["peak_overdue_hour"] is not None else start
-    hour = controls[2].slider("Hour", 0, H - 1, int(default_hour), key=f"{sid}:net_hour")
+    hour = slider("Hour", 0, H - 1, int(default_hour), f"{ns}:net_hour", where=controls[2])
     result = runs[net_run].result
     status = result.service_status[hour]
     used = result.hours[hour].service_used
@@ -855,7 +1120,7 @@ with tab_timeline, guarded("The Timeline tab"):
     st.markdown("**Cash balances by participant** (end of hour)")
     short_b = summaries["B"]["participants_cash_short"]
     default_people = short_b or participant_ids[:6]
-    people = st.multiselect("Participants", participant_ids, default=default_people, format_func=names.get, key=f"{sid}:tl_people")
+    people = st.multiselect("Participants", participant_ids, default=default_people, format_func=names.get, key=f"{ns}:tl_people")
     if people:
         show_chart(charts.balance_multiples(chosen, people, names, pal, cur), "tl_bal", table=False)
     with st.expander("Table view: hourly series"):
@@ -870,15 +1135,16 @@ with tab_evidence, guarded("The Interventions & evidence tab"):
     st.markdown(f"#### {len(intervention_keys)} interventions against the same stressed run B")
     st.caption("Rankings below describe this scenario under its declared assumptions only. They are not general "
                "statements about which intervention is better.")
-    money_metric = METRIC_KIND.get(rank_metric, "count").startswith("money")
+    rank_unit = metric_def(rank_metric)
     rows = [{"label": runs["B"].label, "kind": "stress", "raw": summaries["B"][rank_metric],
-             "value": cur.to_major(summaries["B"][rank_metric]) if money_metric else summaries["B"][rank_metric]}]
+             "value": rank_unit.chart_value(summaries["B"][rank_metric], cur)}]
     for k in intervention_keys:
         raw = summaries[k][rank_metric]
-        rows.append({"label": runs[k].label, "kind": runs[k].kind, "raw": raw,
-                     "value": cur.to_major(raw) if money_metric else raw})
-    show_chart(charts.intervention_bars(rows, pal, METRIC_LABEL.get(rank_metric, rank_metric),
-                                        lambda v: fmt(v, METRIC_KIND.get(rank_metric, "count"))), "ev_bars")
+        rows.append({"label": runs[k].label, "kind": runs[k].kind, "raw": raw, "value": rank_unit.chart_value(raw, cur)})
+    show_chart(charts.intervention_bars(rows, pal, rank_unit.axis_title(cur), lambda v: fmt(v, rank_metric, unit=True)),
+               "ev_bars")
+    for kind, why in not_compared.items():
+        st.caption(f"{INTERVENTION_LABELS[kind]} is not compared: {why}")
     ranking = comparison.ranking(rank_metric)
 
     def change_text(row: dict) -> str:
@@ -900,33 +1166,54 @@ with tab_evidence, guarded("The Interventions & evidence tab"):
                     st.markdown(f"- {line}")
 
     all_keys = ["A", "B"] + intervention_keys
-    st.dataframe(pd.DataFrame([{"Metric": label, **{runs[k].label: fmt(summaries[k].get(key), kind) for k in all_keys}}
-                               for key, label, kind in HEADLINE_METRICS]), hide_index=True)
+    st.dataframe(pd.DataFrame([{"Metric": label, **{runs[k].label: fmt(summaries[k].get(key), key) for k in all_keys}}
+                               for key, label, _ in HEADLINE_METRICS]), hide_index=True)
 
     st.divider()
     st.markdown("#### How robust is the ranking?")
-    st.caption("The same comparison re-run under changed assumptions, one change at a time: the other settlement rules, "
-               "the outage earlier or later, shorter or longer, lower or higher opening balances, less throughput. Each "
-               "cell is the share of *that variant's* stress disruption the intervention removes (★ = best in the row; "
-               "blue = less disruption, red = more).")
-    robust_text = robustness_paragraph(robust)
-    if robust_text:
-        st.markdown(robust_text)
-    robust_labels = {k: INTERVENTION_LABELS[k] for k in robust["plans"]}
-    show_chart(charts.robustness_heatmap(robust, robust_labels, pal, cur), "ev_robust")
-    regret_kind = METRIC_KIND.get(rank_metric, "count")
-    st.dataframe(pd.DataFrame([{
-        "Intervention": robust_labels[k],
-        "Best (or within 1%)": f"{x['practical_wins']} of {x['tested']}",
-        "Largest shortfall against the best": (fmt(x["max_regret"], regret_kind)
-                                               + (f" ({x['max_regret_share'] * 100:.0f}% of B)" if x["max_regret_share"] else "")),
-        "In variant": next((v["label"] for v in robust["variants"] if v["key"] == x["max_regret_variant"]), "–"),
-        "Reduction range": (f"{x['min_reduction_pct']:.0f}% to {x['max_reduction_pct']:.0f}%"
-                            if x["min_reduction_pct"] is not None else "–"),
-        "Makes it worse in": f"{x['worsens_in']} of {x['tested']}",
-    } for k, x in sorted(robust["summary"].items(), key=lambda kv: (kv[1]["max_regret"], kv[0]))]), hide_index=True)
-    st.caption("Sorted by largest shortfall against the best option in any variant (minimax regret: smallest first). "
-               "'–' in the grid: the variant has no disruption to reduce.")
+    if robust is None:
+        st.info("Nothing to test: run B has no disruption.")
+    else:
+        joint = st.toggle("Also combine adverse changes (low balances with less throughput, longer outages with a later "
+                          "backup, ...): about 1.5 times the runs", key=f"{ns}:joint", value=False)
+        robust_view = (cached_robustness(base_json, disruptions_json, specs_json, rank_metric, True,
+                                         all_disruptions[0].id, fixed_json) if joint else robust)
+        st.caption("The same comparison re-run under changed assumptions: the other settlement rules, the outage earlier "
+                   "or later, shorter or longer, lower or higher opening balances, less throughput, and responses that "
+                   "deliver less than planned (a later backup, a smaller recovery gain)"
+                   + (", plus combinations of adverse changes" if joint else ", one change at a time")
+                   + ". Doing nothing is one of the options. Each cell is the share of *that variant's* stress disruption "
+                   "the option removes (★ = best in the row; blue = less disruption, red = more). The variants are not "
+                   "weighted: none is treated as more likely than another."
+                   + (" The interventions the file applies stay in every run." if robust_view.get("fixed") else ""))
+        robust_text = robustness_paragraph(robust_view)
+        if robust_text:
+            st.markdown(robust_text)
+        robust_labels = robust_view["labels"]
+        show_chart(charts.robustness_heatmap(robust_view, robust_labels, pal, cur), "ev_robust")
+        tolerance = f"{robust_view['materiality'] * 100:.0f}%"
+        st.dataframe(pd.DataFrame([{
+            "Option": robust_labels.get(k, k),
+            f"Best (or within {tolerance})": f"{x['practical_wins']} of {x['tested']}",
+            "Largest shortfall against the best": (fmt(x["max_regret"], rank_metric, unit=True)
+                                                   + (f" ({x['max_regret_share'] * 100:.0f}% of B)" if x["max_regret_share"] else "")),
+            "In variant": next((v["label"] for v in robust_view["variants"] if v["key"] == x["max_regret_variant"]), "–"),
+            "Reduction range": ("–" if k == NO_INTERVENTION or x["min_reduction_pct"] is None
+                                else f"{x['min_reduction_pct']:.0f}% to {x['max_reduction_pct']:.0f}%"),
+            "Makes it worse in": "–" if k == NO_INTERVENTION else f"{x['worsens_in']} of {x['tested']}",
+        } for k, x in sorted(robust_view["summary"].items(), key=lambda kv: (kv[1]["max_regret"], kv[0]))]),
+            hide_index=True)
+        # Invariant: the configured case is the comparison above, option by option (cyberliquidity.analysis).
+        configured = robust_view["variants"][0]["values"]
+        expected = {NO_INTERVENTION: summaries["B"][rank_metric],
+                    **{k: summaries[run_key(interventions[k])][rank_metric] for k in configured if k != NO_INTERVENTION}}
+        if configured == expected:
+            st.caption("Sorted by largest shortfall against the best option in any variant (minimax regret: smallest "
+                       "first). '–' in the grid: the variant has no disruption to reduce. Check: the configured case "
+                       "reproduces the comparison above for every option.")
+        else:
+            st.warning("The configured case of the robustness check does not reproduce the comparison above "
+                       f"({configured} against {expected}). Please report this as a bug.", icon=":material/warning:")
 
     package_keys = comparison.package_keys()
     if package_keys and rank_metric in LOWER_IS_BETTER:
@@ -946,7 +1233,7 @@ with tab_evidence, guarded("The Interventions & evidence tab"):
             st.dataframe(pd.DataFrame([{
                 "Combination": r["label"], "Removed together": f"{r['combined_pct']:.0f}%",
                 "Expected if independent": f"{r['independent_pct']:.0f}%", "Difference": f"{r['excess_pp']:+.1f} pp",
-                "In this run": r["verdict"], "Gain over best single": fmt(r["gain_over_best_single"], METRIC_KIND.get(rank_metric, "count")),
+                "In this run": r["verdict"], "Gain over best single": fmt(r["gain_over_best_single"], rank_metric, unit=True),
             } for r in prow]), hide_index=True)
         else:
             st.info("Nothing to reduce: run B has no disruption by this metric.")
@@ -957,46 +1244,58 @@ with tab_evidence, guarded("The Interventions & evidence tab"):
                     st.markdown(f"- {line}")
 
     st.divider()
-    st.markdown("#### Exact liquidity backstop")
-    st.caption("How much hour-0 pre-funding would each participant need so that every payment settles exactly as it "
-               "would with unlimited liquidity? Computed from one run with a non-binding credit line, refined by search, "
-               "and re-checked by simulation (docs/MODEL.md section 7.5). It shows what liquidity can do, and what it "
-               "cannot: route-limited delays remain whatever the amount.")
-    (st.success if backstop.verified_sufficient else st.warning)(backstop.verdict(money))
-    if backstop.rows:
-        left, right = st.columns([3, 2])
-        with left:
-            show_chart(charts.backstop_bars(backstop, names, pal, cur), "ev_backstop")
-        with right:
-            st.dataframe(pd.DataFrame([{
-                "Participant": names[r["participant"]], "Pre-funding needed": money(r["allocation"]),
-                "Credit-line peak": money(r["peak_draw"]), "First draw (hour)": str(r["first_draw_hour"]),
-                "Cash-blocked hours in B": r["stress_cash_blocked_hours"],
-                "One unit less changes the outcome": {True: "yes", False: "no", None: "–"}[r["tight"]],
-            } for r in backstop.rows]), hide_index=True)
-        st.caption(f"{backstop.runs_used} simulation runs. Pre-funding these amounts is not a recommendation; it is the "
-                   "liquidity this model needs to make cash non-binding in this one scenario.")
+    st.markdown("#### Liquidity backstop: reproducing the unlimited-credit schedule")
+    st.caption("How much hour-0 pre-funding would each participant need so that every payment settles in the same hour as "
+               "with an unlimited credit line? Computed from one run with a non-binding credit line, refined by search, "
+               "and re-checked by simulation (docs/MODEL.md section 7.5). That schedule is one reference, not the best "
+               "outcome liquidity can reach: funding changes which payment reaches scarce capacity first. Only a payment "
+               "with no usable route in its due hour is shown to be beyond any funding.")
+    if backstop is None:
+        st.info(f"Not computed for this run: {backstop_problem}", icon=":material/info:")
+    else:
+        (st.success if backstop.verified_sufficient else st.warning)(backstop.verdict(money))
+        if backstop.rows:
+            left, right = st.columns([3, 2])
+            with left:
+                show_chart(charts.backstop_bars(backstop, names, pal, cur), "ev_backstop")
+            with right:
+                st.dataframe(pd.DataFrame([{
+                    "Participant": names[r["participant"]], "Pre-funding needed": money(r["allocation"]),
+                    "Credit-line peak": money(r["peak_draw"]), "First draw (hour)": str(r["first_draw_hour"]),
+                    "Cash-blocked hours in B": r["stress_cash_blocked_hours"],
+                    "One unit less changes the outcome": {True: "yes", False: "no", None: "–"}[r["tight"]],
+                } for r in backstop.rows]), hide_index=True)
+            st.caption(f"{backstop.runs_used} simulation runs. Pre-funding these amounts is not a recommendation; it is "
+                       "the liquidity this model needs to reproduce one schedule in this one scenario.")
 
     st.divider()
     st.markdown("#### Liquidity buffer sweep")
     st.caption("Reruns B with each tested buffer size (the same amount for every selected participant). It reports the "
-               "smallest *tested* buffer that achieves the selected outcome; this is not a proven minimum. A reference "
-               "run with cash made non-binding for every participant shows what liquidity cannot fix.")
+               "smallest *tested* buffer that achieves the selected outcome; this is not a proven minimum, and outcomes "
+               "need not improve steadily with the amount. When no tested buffer achieves it, the app checks which "
+               "payments no amount of liquidity can help: those with no usable route in any hour the outcome needs.")
     sweep_cols = st.columns([2, 2, 2])
     sweep_people = sweep_cols[0].multiselect("Participants buffered", participant_ids,
-                                             default=buffer_parts or participant_ids, format_func=names.get, key=f"{sid}:sw_people")
+                                             default=buffer_parts or participant_ids, format_func=names.get, key=f"{ns}:sw_people")
     base_amount = buffer_amount or cur.to_major(max((o.amount for o in scenario.obligations), default=0))
     default_grid = sorted({round(base_amount * f) for f in (0, 0.25, 0.5, 1, 1.5, 2, 3)})
     grid_text = sweep_cols[1].text_input(f"Buffer sizes per participant ({cur.code}, comma-separated)",
-                                         ", ".join(f"{g:g}" for g in default_grid), key=f"{sid}:sw_grid")
+                                         ", ".join(f"{g:g}" for g in default_grid), key=f"{ns}:sw_grid")
     outcome = sweep_cols[2].selectbox("Outcome", list(OUTCOMES), format_func=OUTCOMES.get, key="sw_outcome")
     try:
-        grid = [cur.to_minor(float(x)) for x in grid_text.split(",") if x.strip()]
+        grid = [cur.to_minor(x.strip()) for x in grid_text.split(",") if x.strip()]
+        if any(g < 0 for g in grid):
+            raise ValueError("negative")
     except ValueError:
         grid = []
-        st.error("Buffer sizes must be numbers separated by commas.")
+        st.warning("Buffer sizes must be non-negative numbers separated by commas.", icon=":material/edit:")
+    sweep = None
     if sweep_people and grid:
-        sweep = buffer_sweep(comparison.runs["B"].scenario, sweep_people, grid, outcome=outcome, funding_hour=funding_hour)
+        try:
+            sweep = buffer_sweep(comparison.runs["B"].scenario, sweep_people, grid, outcome=outcome, funding_hour=funding_hour)
+        except ValueError as exc:
+            st.info(f"The sweep cannot run on this run B: {plain(str(exc).splitlines()[0])}", icon=":material/info:")
+    if sweep is not None:
         (st.success if sweep.smallest_achieving else st.info)(sweep.verdict(money))
         left, right = st.columns([3, 2])
         with left:
@@ -1007,16 +1306,18 @@ with tab_evidence, guarded("The Interventions & evidence tab"):
                 "Buffer each": money(p.amount_each), "Total supplied": money(p.total_supplied),
                 "Outcome": "achieved" if p.achieved else "not achieved",
                 "Delayed": p.summary["delayed_count"], "Cash-blocked": p.summary["blocked_cash_count"],
-                "Value × hours": fmt(p.summary["overdue_value_hours"], "money_hours"),
+                "Value × hours": fmt(p.summary["overdue_value_hours"], "overdue_value_hours"),
             } for p in sweep.points]), hide_index=True)
-        if sweep.route_limited:
-            st.markdown(f"**Not solvable by liquidity:** {len(sweep.route_limited)} obligation(s) stay delayed even with "
-                        "cash non-binding for every participant, because their routes are unavailable or saturated.")
+        if sweep.unreachable:
+            st.markdown(f"**Beyond any liquidity:** {len(sweep.unreachable)} obligation(s) have no usable route in any hour "
+                        "this outcome needs, so no amount of funding can meet it for them.")
             st.dataframe(pd.DataFrame([{
-                "Obligation": x["obligation_id"], "Payer": names[x["payer"]], "Recipient": names[x["recipient"]],
-                "Amount": money(x["amount"]), "Due hour": x["due_hour"], "Status": x["status"],
-                "Delay (h)": x["delay_hours"], "Operational reasons": ", ".join(x["operational_reasons"]),
-            } for x in sweep.route_limited]), hide_index=True)
+                "Obligation": x["obligation_id"], "Payer": names.get(x["payer"], x["payer"]),
+                "Recipient": names.get(x["recipient"], x["recipient"]), "Amount": money(x["amount"]),
+                "Due hour": x["due_hour"], "Routes it may use": ", ".join(names.get(r_, r_) for r_ in x["routes"]),
+                "Hours checked": (f"{x['hours_needed'][0]}–{x['hours_needed'][-1]}" if x["hours_needed"][0] != x["hours_needed"][-1]
+                                  else str(x["hours_needed"][0])),
+            } for x in sweep.unreachable]), hide_index=True)
 
     st.divider()
     st.markdown("#### Why was this payment delayed?")
@@ -1038,15 +1339,13 @@ with tab_evidence, guarded("The Interventions & evidence tab"):
                     f"{o.mechanism.value.replace('_', ' ')}")
 
         oid = st.selectbox("Delayed obligation", ids, index=ids.index(preferred), format_func=option_label, key=f"{inspect_run}:ev_oid")
-        explanation = Explainer(r).explain(oid)
+        explanation = Explainer(r, runs["A"].result).explain(oid)
         st.markdown(f"**{explanation.headline}**")
         st.markdown(" → ".join(f"`{step.short}`" for step in explanation.chain))
         for step in explanation.chain:
             refs = ", ".join(f"E{e}" for e in step.event_ids if e)
             st.markdown(f"- {step.text}" + (f" :gray[(events {refs})]" if refs else ""))
-        base_outcome = runs["A"].result.outcomes[oid]
-        st.caption(f"In baseline A this obligation settled in hour {base_outcome.settled_hour} "
-                   f"({base_outcome.status.value.replace('_', ' ')}). {explanation.caveat}")
+        st.caption(explanation.caveat)
         left, right = st.columns(2)
         with left:
             st.markdown("Blocked hours")
@@ -1079,6 +1378,45 @@ with tab_evidence, guarded("The Interventions & evidence tab"):
     with st.expander("All obligations in this run (table view)"):
         st.dataframe(pd.DataFrame(obligation_rows(r)), hide_index=True)
 
+    st.divider()
+    st.markdown("#### Does the observation window hide anything?")
+    st.caption("A payment still unsettled when the window ends may settle an hour later or never. This re-runs exactly "
+               "the same payments (the same cohort) with a longer window, so delays cut off by the window can be told "
+               "apart from payments that never settle under these assumptions. Value × hours grows with the window, so "
+               "compare rankings only at the same window.")
+    window_cols = st.columns([2, 3])
+    extra_window = int(window_cols[0].number_input("Extra hours to observe", 1, max(1, 24 * 31 - H), min(24, max(1, 24 * 31 - H)),
+                                                   key=f"{ns}:window_extra"))
+    if H >= 24 * 31:
+        st.caption("The window is already the model's maximum of 31 days.")
+    elif window_cols[1].toggle("Run the longer window", key=f"{ns}:window_run", value=False,
+                               help="One more comparison run per response. Off by default because it repeats every run."):
+        wide = cached_window(stress_json, interventions_json, extra_window, exact)
+        rows_w = []
+        for k, rv in runs.items():
+            if k not in wide["summaries"]:
+                continue
+            before = rv.result.outcomes
+            after = wide["outcomes"][k]
+            cut_off = [oid for oid, o in before.items() if o.status is Status.UNSETTLED_AT_HORIZON]
+            later = [oid for oid in cut_off if after[oid][0] != Status.UNSETTLED_AT_HORIZON.value]
+            last = max((after[oid][1] for oid in later), default=None)
+            rows_w.append({
+                "Run": rv.label, f"Unsettled at hour {H - 1}": len(cut_off),
+                "…settle in the extra hours": len(later), "…last one in hour": "–" if last is None else str(last),
+                f"Still unsettled at hour {wide['horizon'] - 1}": wide["summaries"][k]["unsettled_count"],
+                f"{metric_def(rank_metric).short} ({H} h)": fmt(summaries[k][rank_metric], rank_metric),
+                f"…({wide['horizon']} h)": fmt(wide["summaries"][k][rank_metric], rank_metric),
+            })
+        st.dataframe(pd.DataFrame(rows_w), hide_index=True)
+        order_now = [row["run"] for row in comparison.ranking(rank_metric)]
+        longer_ranking = sorted(intervention_keys, key=lambda k: (wide["summaries"][k][rank_metric], k))
+        if order_now and order_now != longer_ranking:
+            st.markdown("**The ranking changes with the longer window:** "
+                        + " · ".join(runs[k].label.replace("C · ", "") for k in longer_ranking) + ".")
+        elif order_now:
+            st.caption("The ranking of the responses is the same with the longer window.")
+
 # ---------------------------------------------------------------- stress lab
 
 PLAN_LABELS = {"none": "No intervention", **{k: INTERVENTION_LABELS[k] for k in KINDS}}
@@ -1095,23 +1433,24 @@ with tab_lab, guarded("The Stress lab"):
 
         st.markdown("#### 1 · Which service matters most?")
         c = st.columns(4)
-        lab_start = c[0].slider("Outage start (hour)", 0, H - 1, key=f"lab:{sid}:start", **lab_value(f"lab:{sid}:start", start))
-        lab_duration = c[1].slider("Duration (h)", 1, H, key=f"lab:{sid}:duration", **lab_value(f"lab:{sid}:duration", duration))
-        lab_severity = c[2].slider("Capacity lost (%)", 10, 100, step=5, key=f"lab:{sid}:severity", **lab_value(f"lab:{sid}:severity", severity))
+        lab_start = slider("Outage start (hour)", 0, H - 1, start, f"lab:{ns}:start", where=c[0])
+        lab_duration = slider("Duration (h)", 1, H, duration, f"lab:{ns}:duration", where=c[1])
+        lab_severity = slider("Capacity lost (%)", min(10, severity), 100, severity, f"lab:{ns}:severity", where=c[2],
+                              step=5 if severity % 5 == 0 else 1)
         lab_metric = c[3].selectbox("Rank by", LAB_METRICS, format_func=lambda m: METRIC_LABEL.get(m, m), key="lab:metric",
                                     **first("lab:metric", index=0))
         scan = lab_scan(base_json, lab_start, lab_duration, lab_severity, 0, activation_delay, specs_json, lab_metric)
         worst = scan[0]
         st.markdown(f"With the same {lab_duration} h outage from hour {lab_start}, **{names[worst['service']]}** causes the "
-                    f"most disruption ({fmt(worst[lab_metric], METRIC_KIND.get(lab_metric, 'count'))} by "
+                    f"most disruption ({fmt(worst[lab_metric], lab_metric, unit=True)} by "
                     f"{RANKING_LABELS.get(lab_metric, lab_metric)}). Ranks can change with the start hour: see section 3.")
         left, right = st.columns([2, 3])
         with left:
-            show_chart(charts.criticality_bars(scan, names, pal, cur, selected=service), "lab_scan_chart")
+            show_chart(charts.criticality_bars(scan, names, pal, cur, selected=service, metric=lab_metric), "lab_scan_chart")
         with right:
             st.dataframe(pd.DataFrame([{
                 "Service": names[r_["service"]], "Routes down": len(r_["routes_unavailable"]),
-                "Delayed": r_["delayed_count"], "Value × hours": fmt(r_["overdue_value_hours"], "money_hours"),
+                "Delayed": r_["delayed_count"], "Value × hours": fmt(r_["overdue_value_hours"], "overdue_value_hours"),
                 "Short of cash": r_["participants_cash_short_count"],
                 "Contagion steps": "–" if r_["max_generation"] is None else str(r_["max_generation"]),
                 "Best intervention": (INTERVENTION_LABELS.get(r_.get("best_intervention"), "–") if r_.get("best_intervention")
@@ -1124,13 +1463,13 @@ with tab_lab, guarded("The Stress lab"):
 
         st.markdown("#### 2 · How long can the outage last?")
         c = st.columns([2, 3, 2])
-        prof_service = c[0].selectbox("Service", service_ids, format_func=service_label, key=f"lab:{sid}:prof_service",
-                                      **first(f"lab:{sid}:prof_service", index=service_ids.index(service)))
+        prof_service = c[0].selectbox("Service", service_ids, format_func=service_label, key=f"lab:{ns}:prof_service",
+                                      **first(f"lab:{ns}:prof_service", index=service_ids.index(service)))
         lab_outcomes = [o for o in OUTCOMES if o != "selected_payers_on_time"]
         prof_outcome = c[1].selectbox("Outcome that must hold", lab_outcomes, format_func=OUTCOMES.get, key="lab:outcome",
                                       **first("lab:outcome", index=lab_outcomes.index("priority_on_time")))
-        durations_text = c[2].text_input("Durations tested (h)", key=f"lab:{sid}:durations",
-                                         **first(f"lab:{sid}:durations", value="1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24, 30, 36"))
+        durations_text = c[2].text_input("Durations tested (h)", key=f"lab:{ns}:durations",
+                                         **first(f"lab:{ns}:durations", value="1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24, 30, 36"))
         try:
             prof_durations = tuple(sorted({int(x) for x in durations_text.split(",") if x.strip() and 0 < int(x) <= H}))
         except ValueError:
@@ -1163,8 +1502,8 @@ with tab_lab, guarded("The Stress lab"):
 
         st.markdown("#### 3 · When is the worst time for it to start?")
         c = st.columns([2, 2, 3])
-        start_duration = c[0].slider("Duration (h)", 1, H, key=f"lab:{sid}:start_duration", **lab_value(f"lab:{sid}:start_duration", duration))
-        compare_key = f"lab:{sid}:{prof_service}:compare_plan"
+        start_duration = slider("Duration (h)", 1, H, duration, f"lab:{ns}:start_duration", where=c[0])
+        compare_key = f"lab:{ns}:{prof_service}:compare_plan"
         compare_plan = c[1].selectbox("Compare with", ["none"] + [k for k in KINDS if k in plan_specs and (k != "backup_route" or prof_service == service)],
                                       format_func=lambda k: "Nothing (stress only)" if k == "none" else PLAN_LABELS[k],
                                       key=compare_key, **first(compare_key, index=0))
@@ -1181,12 +1520,12 @@ with tab_lab, guarded("The Stress lab"):
             lo = min(none_rows, key=lambda x: (x["overdue_value_hours"], x["start_hour"]))
             harmless = [x["start_hour"] for x in none_rows if x["overdue_value_hours"] == 0]
             st.caption(f"{names[prof_service]}, {start_duration} h outage: the worst tested start is hour {hi['start_hour']} "
-                       f"({fmt(hi['overdue_value_hours'], 'money_hours')}, {hi['delayed_count']} delayed); the mildest is hour "
-                       f"{lo['start_hour']} ({fmt(lo['overdue_value_hours'], 'money_hours')})."
+                       f"({fmt(hi['overdue_value_hours'], 'overdue_value_hours')}, {hi['delayed_count']} delayed); the mildest is "
+                       f"hour {lo['start_hour']} ({fmt(lo['overdue_value_hours'], 'overdue_value_hours')})."
                        + (f" {len(harmless)} of {len(none_rows)} start hours delay nothing at all." if harmless else "")
                        + f" Starts after hour {last_start} are not tested, so that the outage ends within the horizon.")
-        if st.toggle("Show the full start × duration grid (one run per cell)", key=f"lab:{sid}:surface",
-                     **first(f"lab:{sid}:surface", value=False)):
+        if st.toggle("Show the full start × duration grid (one run per cell)", key=f"lab:{ns}:surface",
+                     **first(f"lab:{ns}:surface", value=False)):
             grid_starts = tuple(range(0, H, 2))
             grid_durations = tuple(d for d in (1, 2, 4, 6, 8, 12, 16, 24, 36) if d <= H)
             surf = lab_surface(base_json, prof_service, grid_starts, grid_durations, severity)
@@ -1240,8 +1579,8 @@ with tab_editor, guarded("The scenario editor"):
         data = scenario.model_dump(mode="json")
         try:
             data["participants"] = [{**p, "name": str(row["name"]), "sector": str(row["sector"] or ""),
-                                     "initial_balance": round(cur.to_minor(float(_num(row[f"opening balance ({cur.code})"], 0)))
-                                                              * bal_pct / 100)}
+                                     "initial_balance": scaled(cur.to_minor(_num(row[f"opening balance ({cur.code})"], 0)),
+                                                               bal_pct)}
                                     for p, (_, row) in zip(data["participants"], parts_df.iterrows())]
             data["services"] = [{**x, "name": str(row["name"]),
                                  "capacity_per_hour": None if _num(row["capacity per hour"]) is None else int(row["capacity per hour"])}
@@ -1253,7 +1592,7 @@ with tab_editor, guarded("The scenario editor"):
                 obligations_out.append({
                     "id": str(row["id"]).strip() if _num(row["id"]) not in (None, "") else f"new_{index + 1}",
                     "payer": row["payer"], "recipient": row["recipient"],
-                    "amount": round(cur.to_minor(float(amount)) * amt_pct / 100) if amount is not None else 0,
+                    "amount": scaled(cur.to_minor(amount), amt_pct) if amount is not None else 0,
                     "due_hour": int(due) + int(shift) if due is not None else -1,
                     "priority": int(_num(row["priority"], 3)),
                     "routes": [x.strip() for x in str(_num(row["routes"], "")).replace(",", ";").split(";") if x.strip()],
@@ -1285,6 +1624,19 @@ with tab_model, guarded("The model note"):
         st.markdown(MODEL_NOTE.read_text(encoding="utf-8"))
     else:
         st.info("docs/MODEL.md not found.")
+    st.markdown("#### How run B relates to the file")
+    if exact:
+        st.markdown("**Exact replay.** Run B is the file as written: every disruption and every intervention it applies. "
+                    f"Its results digest `{comparison.runs['B'].digest()[:16]}…` is the one `cyberliquidity run` prints "
+                    "for the same file.")
+    elif transformations:
+        st.markdown("**Comparison built from the file.** Run B differs from the file in these ways:\n"
+                    + "\n".join(f"- {t}" for t in transformations))
+    else:
+        st.markdown("**Comparison built from the file, unchanged:** run B uses the file's disruptions as written "
+                    "(the file applies no interventions).")
+    st.caption(f"File scenario digest `{scenario_digest(scenario)[:16]}…`; run B scenario digest "
+               f"`{scenario_digest(comparison.runs['B'].scenario)[:16]}…`.")
     with st.expander("Scenario JSON for run B (exactly what was simulated)"):
         st.code(json.dumps(comparison.runs["B"].scenario.model_dump(mode="json"), indent=2)[:20000], language="json")
 
@@ -1300,6 +1652,10 @@ if failed:
              icon=":material/gpp_bad:")
 else:
     movements = sum(report.entries for report in audits.values())
-    st.caption(f":material/verified_user: **Integrity audit passed** for all {len(audits)} runs on this page: "
-               f"{movements:,} cash movements replay exactly to every recorded balance.  \n"
+    settled = sum(report.settlements for report in audits.values())
+    st.caption(f":material/verified_user: **Integrity audit passed** for all {len(audits)} runs on this page "
+               f"({len(next(iter(audits.values())).checks)} checks each): {movements:,} cash movements replay to every "
+               f"recorded balance, {settled:,} settlements match their obligations, routes, capacity and cash movements, "
+               "and outcomes, hourly series and totals rebuild exactly. It checks the bookkeeping, not that the "
+               "settlement rules chose these settlements (the differential tests do that).  \n"
                f"CyberLiquidity {__version__} · scenario digest `{scenario_digest(scenario)[:16]}` · {DISCLAIMER}")

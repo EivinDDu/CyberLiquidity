@@ -142,29 +142,95 @@ def manifest(runs: Mapping[str, SimulationResult], labels: Mapping[str, str] | N
 
 def bundle_zip(runs: Mapping[str, SimulationResult], labels: Mapping[str, str] | None = None,
                extra_files: Mapping[str, str] | None = None, extra_manifest: Mapping[str, Any] | None = None) -> bytes:
-    """A deterministic zip archive with every run's configuration, results and ledgers."""
+    """A deterministic zip archive with every run's configuration, results and ledgers.
+
+    Two different checks travel with it. *Reproducibility*: re-running a folder's ``scenario.json`` must print
+    the results digest recorded in ``manifest.json`` (the digest covers the event and cash ledgers). *Integrity
+    of the files themselves*: ``manifest.json`` and ``SHA256SUMS`` list the SHA-256 of every other file in the
+    archive, so any edited table (``obligations.csv``, ``summary.json``, ...) can be detected with
+    ``sha256sum -c SHA256SUMS`` (or ``shasum -a 256 -c SHA256SUMS``) inside the unpacked folder.
+    """
+    files: dict[str, str] = {"README.txt": (
+        f"{DISCLAIMER}\n\n"
+        "Each folder holds one simulation run: scenario.json is the exact input; events.csv is the full event\n"
+        "ledger; ledger.csv the cash movements; obligations.csv the per-obligation outcomes; blocks.csv every\n"
+        "hour an obligation could not settle with all reasons; hourly.csv, balances.csv and services.csv the\n"
+        "time series. Amounts are integer minor currency units.\n\n"
+        "Check the whole bundle (from the CyberLiquidity repository, venv active):\n"
+        "    cyberliquidity verify <this zip file>\n"
+        "It re-runs every folder's scenario.json: both digests must match manifest.json, and every file\n"
+        "must be identical to the file a fresh run writes.\n\n"
+        "Reproduce one run:\n"
+        "    cyberliquidity run <folder>/scenario.json\n"
+        "and compare the printed results digest with manifest.json. Or open the app, choose\n"
+        "\"Upload your own scenario\", upload <folder>/scenario.json and keep \"Replay this file exactly\".\n\n"
+        "Check that no file was changed by accident (inside the unpacked cyberliquidity_bundle folder):\n"
+        "    sha256sum -c SHA256SUMS        (Linux)\n"
+        "    shasum -a 256 -c SHA256SUMS    (macOS)\n"
+        "The list is not a signature: whoever edits a file can recompute it. The verify command also\n"
+        "regenerates every run file from its scenario.json, so an edited result table is caught even\n"
+        "then. Whether scenario.json is the scenario you expected can only be checked against a\n"
+        "scenario digest received separately.\n"
+    )}
+    for key, result in runs.items():
+        folder = _safe(key)
+        for name, text in run_files(result, (labels or {}).get(key, key)).items():
+            files[f"{folder}/{name}"] = text
+    for name, text in (extra_files or {}).items():
+        files[name] = text
+    sums = {name: hashlib.sha256(text.encode("utf-8")).hexdigest() for name, text in sorted(files.items())}
+    files["SHA256SUMS"] = "".join(f"{digest}  {name}\n" for name, digest in sums.items())
+    document = manifest(runs, labels, extra_manifest)
+    document["files_sha256"] = sums
+    files = {"manifest.json": json.dumps(document, indent=2, sort_keys=True) + "\n", **files}
+
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        def add(name: str, text: str) -> None:
+        for name, text in files.items():
             info = zipfile.ZipInfo(f"cyberliquidity_bundle/{name}", date_time=_FIXED_ZIP_TIME)
             info.compress_type = zipfile.ZIP_DEFLATED
             archive.writestr(info, text)
-
-        add("manifest.json", json.dumps(manifest(runs, labels, extra_manifest), indent=2, sort_keys=True) + "\n")
-        add("README.txt", (
-            f"{DISCLAIMER}\n\n"
-            "Each folder holds one simulation run: scenario.json is the exact input; events.csv is the full event\n"
-            "ledger; ledger.csv the cash movements; obligations.csv the per-obligation outcomes; blocks.csv every\n"
-            "hour an obligation could not settle with all reasons; hourly.csv, balances.csv and services.csv the\n"
-            "time series. Amounts are integer minor currency units.\n\n"
-            "Reproduce a run (from the CyberLiquidity repository, venv active):\n"
-            "    cyberliquidity run <folder>/scenario.json\n"
-            "and compare the printed results digest with manifest.json.\n"
-        ))
-        for key, result in runs.items():
-            folder = _safe(key)
-            for name, text in run_files(result, (labels or {}).get(key, key)).items():
-                add(f"{folder}/{name}", text)
-        for name, text in (extra_files or {}).items():
-            add(name, text)
     return buffer.getvalue()
+
+
+MAX_BUNDLE_BYTES = 256 * 2**20  # the archive itself
+MAX_BUNDLE_ENTRIES = 5_000
+MAX_BUNDLE_FILE_BYTES = 64 * 2**20  # uncompressed size of one file: a check never inflates a "zip bomb"
+
+
+def bundle_entries(data: bytes) -> dict[str, zipfile.ZipInfo]:
+    """The archive's entries by their name inside the bundle folder, refusing archives that are unreasonably large."""
+    if len(data) > MAX_BUNDLE_BYTES:
+        raise ValueError(f"the archive is larger than {MAX_BUNDLE_BYTES // 2**20} MB")
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        infos = archive.infolist()
+    if len(infos) > MAX_BUNDLE_ENTRIES:
+        raise ValueError(f"the archive has {len(infos):,} entries (at most {MAX_BUNDLE_ENTRIES:,} are checked)")
+    too_big = [i.filename for i in infos if i.file_size > MAX_BUNDLE_FILE_BYTES]
+    if too_big:
+        raise ValueError(f"{too_big[0]} would unpack to more than {MAX_BUNDLE_FILE_BYTES // 2**20} MB")
+    return {info.filename.removeprefix("cyberliquidity_bundle/"): info for info in infos}
+
+
+def verify_bundle(data: bytes) -> list[str]:
+    """Problems found when checking a bundle's files against its SHA-256 list (empty list = intact)."""
+    problems = []
+    try:
+        entries = bundle_entries(data)
+    except (ValueError, zipfile.BadZipFile) as exc:
+        return [f"not checked: {exc}"]
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        names = {name: info.filename for name, info in entries.items()}
+        try:
+            listed = json.loads(archive.read(names["manifest.json"]).decode("utf-8"))["files_sha256"]
+        except (KeyError, ValueError):
+            return ["manifest.json has no files_sha256 list (bundles made before version 0.5.0 have none), "
+                    "so the files cannot be checked"]
+        for name, digest in listed.items():
+            if name not in names:
+                problems.append(f"{name} is missing")
+            elif hashlib.sha256(archive.read(names[name])).hexdigest() != digest:
+                problems.append(f"{name} was changed")
+        extra = sorted(set(names) - set(listed) - {"manifest.json", "SHA256SUMS"})
+        problems.extend(f"{name} is not listed" for name in extra)
+    return problems

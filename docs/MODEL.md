@@ -1,8 +1,8 @@
 # CyberLiquidity model note
 
-**Engine version 0.4.0.** This note gives the rules, equations, assumptions, limitations and metric definitions behind every number the application shows. The code is in `src/cyberliquidity/`, and the tests in `tests/` check the rules stated here.
+**Package version 0.5.0, engine version 0.4.0.** This note gives the rules, equations, assumptions, limitations and metric definitions behind every number the application shows. The code is in `src/cyberliquidity/`, and the tests in `tests/` check the rules stated here.
 
-Version 0.4 changes no rule: it is faster and gives exactly the 0.3 results (a regression test checks recorded 0.3 digests), and the backstop stops hopeless trial runs early (7.5, step 5). Version 0.3 added multilateral offsetting (7.8), the priority reserve (7.9) and the robustness check (7.10). Version 0.2 adds committed credit lines (7.4), the exact liquidity backstop (7.5), combinations of interventions (7.6), contagion generations (6.5) and the stress-lab analyses (6.6). Every rule of version 0.1 is unchanged: for scenarios that use only 0.1 features, the 0.2 engine reproduces the 0.1 events and ledger byte for byte, which a regression test checks against recorded 0.1 digests.
+Version 0.5 changes no settlement rule, so the engine version and every results digest stay as in 0.4. It changes what is *concluded* from the runs. Delays are attributed to a disruption only by comparison with the undisrupted run (6.5). Impossibility is claimed only where route states prove it (7.2). The backstop and offsetting state what they do not show (7.5, 7.8). The robustness check includes doing nothing, responses that deliver less and optional combined changes, and its configured case is the comparison itself (7.10). Version 0.5 also adds one metric registry (6.2), exact decimal rounding (6.7), the observation-window check (6.8), exact replay of uploaded files, checksummed bundles with `cyberliquidity verify`, and a wider integrity audit (13). Version 0.4 changes no rule: it is faster and gives exactly the 0.3 results (a regression test checks recorded 0.3 digests), and the backstop stops hopeless trial runs early (7.5, step 5). Version 0.3 added multilateral offsetting (7.8), the priority reserve (7.9) and the robustness check (7.10). Version 0.2 adds committed credit lines (7.4), the exact liquidity backstop (7.5), combinations of interventions (7.6), contagion generations (6.5) and the stress-lab analyses (6.6). Every rule of version 0.1 is unchanged: for scenarios that use only 0.1 features, the 0.2 engine reproduces the 0.1 events and ledger byte for byte, which a regression test checks against recorded 0.1 digests.
 
 > **Synthetic scenario. Results are conditional on model assumptions and are not forecasts of real incidents.**
 
@@ -14,7 +14,17 @@ What it is **not**:
 
 - not a forecast and not calibrated to any real market, firm or provider;
 - not a risk model: it has no probabilities, expected losses, confidence intervals or return-on-investment figures;
-- not a claim of methodological novelty. Payment-system simulators already exist, including central-bank tools such as the Bank of Finland's BoF-PSS2, and so do studies of operational outages and liquidity in payment systems. Positioning this work against that literature is part of the next stage (see `docs/NEXT_STEPS.md`).
+- not a claim of methodological novelty (1.1).
+
+### 1.1 Related work
+
+Payment-system simulation is an established field. The closest work known to us is listed below; no systematic literature review has been done (`docs/NEXT_STEPS.md`).
+
+- **BoF-PSS3**, the Bank of Finland's payment and settlement system simulator, is a general tool for replicating payment and securities settlement systems. The Bank makes it available for research, mainly to central banks. Its documented uses include stress testing, liquidity analysis and the testing of settlement algorithms, and it supports multisystem setups and agent-based modelling. CyberLiquidity implements one stylised settlement model and replicates no real system.
+- **T. Khiaonarong, K. Korpinen and E. Islam, *Using Simulations for Cyber Stress Testing Exercises*, IMF Working Paper WP/25/85 (2025).** The authors use the Bank of Finland's simulator with transaction-level data to simulate cyber-attacks on a major bank, a critical service provider, a large-value payment system and a foreign-exchange settlement system, and measure the stress with a range of risk metrics. They report that queuing and liquidity-saving mechanisms help a centralised payment system recover. CyberLiquidity has queues and one greedy offsetting rule, but its data are synthetic, so its results cannot be compared with theirs.
+- **ECB, *Cyber resilience stress testing from a macroprudential perspective*, Macroprudential Bulletin (2025).** The article describes how cyber incidents can become systemic through operational, financial and confidence channels. CyberLiquidity models the first two only. It has no confidence effects and no behavioural responses (section 9, item 10).
+
+The differences are of scope, and they are not shown to be new. CyberLiquidity couples an explicit dependency graph of services (cloud regions, identity providers, payment providers) to firms' payment obligations, and it attributes each delay by comparison with the same run without the disruption.
 
 ## 2. Two networks and the accounting boundary
 
@@ -160,6 +170,7 @@ A payment due in hour *h* is **on time** if it settles in hour *h* (by the end o
 - **Overdue at end of hour h**: obligations with `due_hour ≤ h` not settled by the end of hour *h*, by count and value. This is the payment backlog.
 - **Peak outstanding overdue value**: the maximum of that value over all hours.
 - **Overdue value × hours**: `sum over hours of overdue value = sum over obligations of amount × overdue hours`. A measure of disruption intensity in currency-hours; the default ranking metric.
+- **One definition per metric.** Every metric shown by the app, the report and the command line is defined once (`cyberliquidity.metrics.METRICS`), with its name, dimension (a count of payments, money, money × hours, hours) and whether lower is better. All formatting goes through that definition. A count is therefore always shown as a number of payments and never in currency units, in tables, charts and hover text alike.
 - **Settlement-delay distribution**: completed payments grouped by delay, with delay 0 meaning on time. Percentiles use the nearest-rank method. The mean delay includes on-time payments at 0.
 - **Blocked by**: the number of obligations ever blocked by an unavailable service, by exhausted capacity, or by insufficient cash. An obligation can count under several of these.
 - **Backlog recovery**: the overdue count and value at the end of the last outage phase, the first later hour that ends with nothing overdue, and the hours needed.
@@ -192,21 +203,28 @@ Over all its blocked hours, each delayed obligation also gets a **mechanism**:
 - **A cash shortfall is not insolvency.** A firm can be short in one hour and fully able to pay an hour later.
 - **Peak overdue value is not "liquidity required"**: as the hand example in section 12 shows, 200 can be overdue with only 100 of cash in the system. Funding needs are explored only by rerunning: with buffers (section 7.2), and with the exact backstop, which is itself verified by simulation runs (section 7.5).
 
-### 6.5 Contagion generations
+### 6.5 Attribution: which delays the disruption caused, and how
 
-Each delayed obligation gets a *kind* and a *step* (generation), computed only from blocking records:
+Two questions are kept apart (`cyberliquidity.cascade`).
 
-- **direct, step 0**: blocked at least once by an operational reason;
-- **propagated, step k ≥ 1**: only ever cash-blocked while its payer was owed overdue incoming payments, and reachable in *k* links from a direct delay. A link *u → v* means *u* was among the payer's overdue inflows when *v* was cash-blocked. The step is the **shortest** such path (breadth-first from all direct delays), so cycles of mutual waiting cannot inflate it;
-- **unlinked**: cash-blocked with no recorded path back to a direct delay, for example a shortfall without overdue inflows, or gridlock where two firms wait only for each other.
+**1. Did the disruption delay this payment?** The baseline is run A: the same scenario with no disruption and no intervention. A payment's **extra delay** is its overdue hours in the run minus its overdue hours in A. The two runs differ only by the disruption (and the intervention, if any), and the engine is deterministic, so a positive extra delay is an effect of that difference under the model's rules. A payment that is at least as late in A is **pre-existing**: the disruption added nothing to it. Only this comparison is a demonstrated effect, and only of the disruption as a whole.
+
+**2. Through which mechanism?** This is read only from the blocking records in the hours of extra delay, that is, the hours in which A had already settled the payment:
+
+- **direct, step 0**: every route was blocked, at least one of them by a service that the disruption made unavailable or slower in that hour;
+- **congestion, step 0**: every route was blocked, but only by throughput limits that the disruption did not reduce, used up by other payments (for example the backlog after an outage);
+- **propagated, step k ≥ 1**: blocked by insufficient cash while the payer was owed a payment that A had already settled by that hour and the run had not, where that payment was itself attributed (direct, congestion or propagated) from that hour or earlier. A link *u → v at hour h* records that *v* waited for *u* in hour *h*. Steps are shortest **time-respecting** paths, in which each link is no earlier than the one before it. A payer therefore cannot be said to wait for a delay that had not happened yet, and cycles of mutual waiting (gridlock) cannot inflate the step;
+- **unexplained**: later than in A, but no recorded block in its extra hours links it to the disruption (for example because the order of payments changed).
+
+A link is recorded evidence that *v* waited for *u*. It is not proof that *u* alone caused *v*'s delay.
 
 Derived measures:
 
 - **contagion depth**: the largest step;
-- **delayed value by step**;
-- per participant: first hour short of cash, hours short, largest single shortfall, whether any of its own payments was route-blocked, the step at which it was reached, and delayed value in and out.
+- count, value and extra value × hours by step and kind;
+- per participant: first hour short of cash, hours short, largest single shortfall, whether any of its payments was held at a service the disruption affected, the step at which it was reached, and delayed value in and out. The app and the report show the run-A figures beside them.
 
-A participant that is short of cash but never had a payment route-blocked is **indirectly affected**: the disruption reached it only through delayed incoming money. Links are recorded dependencies, not counterfactual proofs; compare with the baseline run for that.
+A participant is **reached only through money owed to it** when at least one of its payments is propagated and none of them was ever held at a service the disruption affected. Two cases are regression tests: with no disruption nothing is attributed and every delay is pre-existing; and an outage that starts after a shortfall already exists is not blamed for it.
 
 ### 6.6 Stress-lab analyses
 
@@ -216,6 +234,14 @@ Each analysis is a set of ordinary runs of the same schedule; nothing is sampled
 - **Duration profile and tolerance**: one service, a list of tested durations, with and without interventions. The *longest tolerated outage* for an outcome is the longest tested duration such that the outcome holds at every tested duration up to it. The first failing duration is the *first breach*, and non-monotone cases are flagged. The true threshold lies between the two tested values; durations are never interpolated.
 - **Start profile**: one service and duration, one run per start hour such that the outage ends within the horizon.
 - **Impact surface**: a start-hour × duration grid of one metric for the stress run.
+
+### 6.7 Amounts and rounding
+
+Amounts are integers in minor units (cents). An amount typed in major units, in the scenario editor or the app's controls, is read as the decimal number it is written as and rounded half away from zero. 0.005 EUR is 1 cent, 1.005 EUR is 101 cents and 2.675 EUR is 268 cents, where binary floating point would give 100 and 267 cents for the last two. Percentage scaling in the editor uses the same decimal rule. Values that are not numbers, infinite values and true/false values are rejected.
+
+### 6.8 Cohort and observation window
+
+The scenario's obligations are the **cohort**, the payments whose fate is followed. The horizon is the **observation window**, how long they are followed. A payment still unsettled at the horizon is right-censored (6.1). The app's check *Does the observation window hide anything?* re-runs A, B and every response with the same cohort and a longer window (`variants.observation_window`). No payment is added, removed or moved. It then reports how many payments are still unsettled at the end of each window, and whether the ranking of the responses changes.
 
 ## 7. Interventions
 
@@ -229,7 +255,11 @@ From `active_from_hour`, every obligation that lists one of the `primary_routes`
 
 Selected participants receive funding transfers at `funding_hour` (default 0). Each is recorded as an `intervention_funding` ledger entry from an account outside the boundary. Buffers create no unexplained cash and do not touch the operational network.
 
-**Buffer sweep.** The stressed run is repeated for a user-defined grid of amounts per participant. The app reports the **smallest tested buffer that achieves the selected outcome**, which is not a proven minimum: untested amounts are unknown, and outcomes need not be monotonic. A **cash-unconstrained reference run** pre-funds every payer with the full value of its outgoing obligations, so cash can never bind. Whatever is still delayed there is **route-limited**: no amount of liquidity can fix it.
+**Buffer sweep.** The stressed run is repeated for a user-defined grid of amounts per participant. The app reports the **smallest tested buffer that achieves the selected outcome**. That is not a proven minimum: untested amounts are unknown, and outcomes need not be monotone in the amount (section 7.5 has an example in which more money settles fewer payments on time). If no tested amount achieves the outcome, the sweep says only that: *No tested buffer achieved this outcome. That does not show that no buffer can.*
+
+The sweep claims impossibility in one case only, and there the claim is a proof under the model's rules. An obligation is **beyond any liquidity** if, in every hour in which the outcome needs it to settle, none of its eligible routes is usable: a service on the route is unavailable or has no capacity at all, or the route (a backup) is not yet active. Buffers and credit lines change neither service states nor route eligibility, so this holds for every amount and every targeting. Capacity that is merely used up by other payments does not count, because funding can change which payment reaches it first. A test checks the claim against every hour-0 buffer allocation on a grid for 300 random small scenarios, about 3,000 allocations in all.
+
+The sweep also reports a **cash-unconstrained reference run**, in which every payer is pre-funded at hour 0 with the total of its outgoing obligations, so that cash never binds. It is one schedule, not a bound. Its delays are reported as *still delayed in the reference run*, not as beyond the reach of liquidity.
 
 ### 7.3 Faster service recovery
 
@@ -243,9 +273,9 @@ Selected participants get a facility with a `limit`, usable from `available_from
 
 ### 7.5 Exact liquidity backstop
 
-Question: how much hour-0 pre-funding does each participant need so that every payment settles exactly as it would with unlimited liquidity for those participants?
+Question: which hour-0 pre-funding per participant **reproduces the cash-unconstrained reference schedule**, so that every payment settles exactly as it does with unlimited credit for those participants?
 
-1. Run the stressed scenario once with a **non-binding** credit line for the covered participants (default: everyone with outgoing obligations). Its limit is each participant's total outgoing obligations, which no draw can exceed. Its outcome is the best that liquidity for these participants can achieve. Whatever is still delayed is **route-limited**.
+1. Run the stressed scenario once with a **non-binding** credit line for the covered participants (default: everyone with outgoing obligations). Its limit is each participant's total outgoing obligations, which no draw can exceed. Its schedule is the **reference schedule**. It is one schedule, not the best outcome liquidity can reach. Funding changes the order in which payments reach scarce route capacity, so a smaller or differently targeted allocation can settle *more* payments on time (example below). Payments still delayed in the reference are reported as such. Only the route-state test of 7.2 shows that a payment is beyond the reach of liquidity.
 2. **Sufficiency of the peaks.** Pre-funding each participant with its peak draw *P* reproduces that outcome exactly. At every check where the credit run settled a payment, the post-payment position was at least *−P*, so *n + P ≥ A*. A payment the credit run did not settle at a check failed for a route reason, which is unchanged. By induction the two runs settle the same payments in the same order. A cash flag can remain only on hours in which the payment's route was unusable anyway.
 3. **Tightness.** With `next_step` recycling, one minor unit less for a participant makes the payment at its peak infeasible at that check. The payer cannot gain usable cash later in the same hour, so a cash block is recorded. With `within_step` recycling the peak can exceed the need: a pre-funded payer can sometimes wait for money arriving later in the same hour, whereas a credit line is drawn the moment the payment is reached in the queue.
 4. **Refinement.** Each amount is therefore lowered by binary search, largest first, keeping the outcome identical to the unlimited-liquidity run with no payment of a covered participant held up by cash alone. The search repeats until nothing changes (at most three passes). Every final amount is then re-checked: one minor unit less must change the outcome.
@@ -257,7 +287,9 @@ Question: how much hour-0 pre-funding does each participant need so that every p
 
    Each of these makes the final comparison fail, so stopping returns the verdict a full run would. An allocation that was already tried is not run again. Neither shortcut changes which allocations are tried or the result. The reported run count includes every trial started, and `runs_stopped_early` says how many stopped before the horizon.
 
-The result is **locally smallest**: no single participant's amount can be lowered by one minor unit. Another allocation with a smaller total may exist, because outcomes need not be monotone in the amounts. Every claim in the verdict is backed by a simulation run in the same computation, and the number of runs is reported. This is the liquidity the *model* needs in *one* scenario, not an estimate of real liquidity needs and not a recommendation.
+The result is **locally smallest**: no single participant's amount can be lowered by one minor unit. Another allocation with a smaller total may exist, because outcomes need not be monotone in the amounts. Every claim in the verdict is backed by a simulation run in the same computation, and the number of runs is reported. This is the funding that reproduces one schedule of the *model* in *one* scenario. It is not an estimate of real liquidity needs and not a recommendation. The backstop rejects a scenario that already applies a credit line or a reserve rule.
+
+**Example: less money, a better outcome.** Participants A and B start with no cash, and both payments below are due in hour 0. A owes an outside supplier 200 (priority 1) and may use a shared route S or an alternative route T. B owes A 100 (priority 2) and may use S only. S and T each process one payment per hour. With 200 for each participant, A pays first (higher priority) through S, its preferred route, and takes S's only slot. B's payment has no other route, so it is late. With 100 each, A cannot yet pay 200, so B pays A through S. A then holds 200 and pays through T, and both payments are on time. The reference run behaves like the first case, so the backstop reproduces a schedule with one late payment, although 100 each gives none (`tests/test_review_regressions.py`).
 
 ### 7.6 Combinations
 
@@ -286,7 +318,7 @@ A liquidity-saving mechanism of the payment system. From `active_from_hour`, aft
 5. **Settlement**: if at least two payments remain, they settle together. Net payers draw committed credit for any shortfall, then pay their net amount into the clearing account `clearing:<intervention>` (`offset_debit`); payments to recipients outside the boundary are paid gross from it (`external_outflow`); net receivers are paid out (`offset_credit`). The clearing account is empty again after every batch. Each obligation is discharged in full and gets its own `SETTLEMENT` event, marked with the batch number.
 6. Net proceeds count as cash received in that hour, so the `next_step` recycling rule applies to them as to any other receipt.
 
-A single payment never forms a batch: after the settlement loop no payment can settle on its own. **Properties.** (i) Without capacity limits, the batch does not depend on the order of removals: a removal only improves the remover's own position and can only worsen others', so the procedure converges to the largest covered set in which every participant keeps a prefix of its own payments in queue order. With capacity limits, a removal can free capacity for another payment, so the tie-break can matter; a test pins one such case. (ii) The rule is greedy, not optimal: it can miss a settleable set (for example by removing a payment that the participant could afford once another of its payments is removed; the settlement loop after the batch then settles it if possible). (iii) Offsetting is **not guaranteed to help**: settling a batch earlier can move cash away from a participant who needed it for a later payment. In 1 of 300 random test structures it increased overdue value × hours.
+A single payment never forms a batch: after the settlement loop no payment can settle on its own. **Properties.** (i) Without capacity limits, the batch does not depend on the order of removals: a removal only improves the remover's own position and can only worsen others', so the procedure converges to the largest covered set in which every participant keeps a prefix of its own payments in queue order. With capacity limits, a removal can free capacity for another payment, so the tie-break can matter; a test pins one such case. (ii) The rule is greedy, not optimal: it can miss a settleable set. Here is an example, which is also a regression test. A holds 10, and B and C hold nothing. C owes B 10 (o1), A owes B 20 (o2), B owes A 10 (o3) and C owes an outside party 20 (o4), all due in hour 0 on one service that processes two payments per hour. Only o1 and o2 get the two route slots. A and C are then both 10 short, the tie goes to A, and o2 is removed. The following rounds remove o1, o4 and o3 in turn, and no batch forms, although o2 and o3 alone could be offset: A pays its net 10 and B receives 10. When the rule forms no batch, the app and the briefing therefore say that the configured rule found none, not that there was no gridlock. (iii) Offsetting is **not guaranteed to help**: settling a batch earlier can move cash away from a participant who needed it for a later payment. In 1 of 300 random test structures it increased overdue value × hours.
 
 This is a simple rule of the kind discussed in the payment-system literature on gridlock resolution (for example M. L. Bech and K. Soramäki, *Gridlock resolution in interbank payment systems*, Bank of Finland Discussion Paper 9/2001); it does not reproduce that paper's algorithm or any particular system's. That study reports the largest benefit when intraday liquidity is scarce. In this model's circular-trade scenario the greedy rule does nothing at the lowest tested balances, because every net payer must cover its net position (`docs/EXPERIMENT.md`). Whether the difference comes from the rule, the network or the data has not been investigated.
 
@@ -298,9 +330,21 @@ The exact liquidity backstop (7.5) rejects a scenario with an applied reserve ru
 
 ### 7.10 Robustness of a ranking
 
-The comparison is re-run under **one-at-a-time assumption variants**: the other liquidity-recycling rule; the other queue order; every outage 3 h earlier and later; every outage 50% shorter and longer; every opening balance 25% lower and higher; every throughput-limited service 25% slower. Variants that coincide with the configured case are dropped. Interventions are applied as *plans* that follow a moved outage (a backup keeps its activation delay; faster recovery targets the first disruption).
+The comparison is re-run under **assumption variants**. These are tested one at a time:
 
-For each variant and intervention the **regret** is how much worse the intervention is than the best one in that variant, in the metric's own units; it is also shown as a share of the configured case's stress disruption so that variants can be compared. Reported: in how many variants each intervention is best or practically tied (regret ≤ 1% of that variant's stress value), its largest regret and where it occurs, the range of its reduction, and in how many variants it makes things worse. The **minimax-regret** intervention has the smallest largest regret. The variants are **not weighted**: none is treated as more likely than another, and nothing here is a probability.
+- the other liquidity-recycling rule, and the other queue order;
+- every outage 3 h earlier and later, and 50% shorter and longer;
+- every opening balance 25% lower and higher;
+- every throughput-limited service 25% slower;
+- two **response-delivery** variants, which change the responses rather than the scenario: a backup that activates 3 h later than planned, and a faster recovery that saves only half of the planned hours.
+
+The **combined check** is opt-in (the app's *Also combine adverse changes*, or `cyberliquidity robustness --joint`). It adds six combinations of adverse changes: lower balances with less throughput; lower balances with a longer outage; a later backup with a longer outage; the other recycling rule with an earlier outage, and with a later one; and all adverse changes at once. Variants that coincide with the configured case are dropped.
+
+**Doing nothing** is one of the options in every variant, and its value is that variant's stress run. The table therefore shows when no tested response helps, and when a response makes things worse.
+
+Responses are applied as *plans* that follow a moved outage. A backup keeps its activation delay after the outage start. An intervention that names its target, such as a faster recovery, keeps that target, because variants move and scale disruptions but keep their ids. In the app's exact-replay mode, the interventions that the file applies stay applied in every variant. The **configured case is the comparison itself**: its values equal those of runs B and C on the same page. The app checks this wherever it shows the robustness check, and would report a mismatch as a bug.
+
+For each variant and intervention the **regret** is how much worse the intervention is than the best one in that variant, in the metric's own units; it is also shown as a share of the configured case's stress disruption so that variants can be compared. Reported: in how many variants each intervention is best or practically tied (regret ≤ 1% of that variant's stress value), its largest regret and where it occurs, the range of its reduction, and in how many variants it makes things worse. The **minimax-regret** option has the smallest largest regret, with doing nothing among the options. The variants are **not weighted**: none is treated as more likely than another, and nothing here is a probability.
 
 ## 8. Explanation traces
 
@@ -311,7 +355,9 @@ Explanations are built only from recorded events; no language model is involved.
 - **Cash-only block**: the payer's shortfall, then the largest overdue incoming payment at that hour, explained recursively (depth limit 8, no repeated obligations).
 - Every step cites event IDs (`SERVICE_STATE`, `BLOCKED`, `SETTLEMENT`) that can be looked up in `events.csv`.
 
-An arrow X → Y means *X was recorded as blocking Y*. For cash links this is a recorded dependency, not a counterfactual proof that X alone caused Y. The app shows the same obligation's baseline outcome next to the trace for comparison.
+An arrow X → Y means *X was recorded as blocking Y*. For cash links this is a recorded dependency, not a counterfactual proof that X alone caused Y.
+
+The headline states the delay and, in descriptive terms, what was recorded while the payment waited: for example *every route it may use was unavailable or full*, or *its payer was short of cash while owed overdue payments*. It then compares the payment with run A (6.5). The headline ends either *Without the disruption it …, so the delay is pre-existing: the disruption did not make it later*, or *… the disruption adds N overdue hours*.
 
 ## 9. Simplifications and limitations
 
@@ -333,10 +379,12 @@ An arrow X → Y means *X was recorded as blocking Y*. For cash links this is a 
 16. Deterministic. Uncertainty modelling (for example over outage durations) is deliberately left out until defensible distributions and interpretations exist.
 17. Outcomes need not be monotone in liquidity or capacity. Extra cash can change which payments use scarce capacity first. In the experiment, a buffer makes one 36-hour identity outage marginally worse.
 18. The exact backstop is locally smallest, not globally (7.5), and is specific to one schedule, ordering and recycling rule.
-19. Contagion links are recorded blocking relationships, not causal proofs (6.5).
+19. Attribution is relative to one baseline run under the same rules. It shows what the disruption changed *in the model*, and its mechanism links are recorded evidence, not causal proofs (6.5).
 20. Stress-lab tolerances are bounded by the tested grid; nothing is interpolated (6.6).
-21. Offsetting can miss settleable sets and can make a run worse (7.8). The backstop does not support reserve rules (7.9).
-22. The robustness check varies one assumption at a time around the configured case; interactions between several changed assumptions are not explored (7.10).
+21. Offsetting uses one greedy rule. It can miss settleable sets, so finding no batch never shows that there was no gridlock, and it can make a run worse (7.8). The backstop does not support scenarios that already apply a credit line or a reserve rule (7.5, 7.9).
+22. The robustness check varies one assumption at a time around the configured case, plus six named combinations on request. It is not a full factorial design, and its variants are not weighted (7.10).
+23. The cash-unconstrained reference and the backstop describe one schedule. They bound nothing (7.2, 7.5).
+24. The accounting boundary is fixed by the scenario. Who counts as a participant (cash modelled) and who as an external party (unlimited cash) changes the results, and this boundary sensitivity has not been analysed yet (`docs/NEXT_STEPS.md`).
 
 ## 10. Confounding assumptions for experiments
 
@@ -376,8 +424,14 @@ Total cash stays 100 throughout. Pre-funding B with an explicit, recorded 100 le
 
 ## 13. Reproducibility
 
-- Results digest: SHA-256 over the canonical event and cash ledgers.
-- Scenario digest: SHA-256 over the canonical scenario JSON.
-- The app's zip export holds each run's exact scenario JSON, its results and ledgers, and a manifest with both digests. Running `cyberliquidity run <run>/scenario.json` reprints the digest for comparison.
-- The results digest includes the engine version. `SimulationResult.digest(engine_version=...)` lets the regression tests show that the 0.3 engine reproduces recorded 0.1 digests for 0.1 scenarios and recorded 0.2 digests for scenarios with credit lines.
+- **Results digest**: SHA-256 over the engine version and the canonical event and cash ledgers. **Scenario digest**: SHA-256 over the canonical scenario JSON.
+- **Exact replay.** An uploaded file is replayed exactly by default. Run B is then the file as written, with every disruption and every intervention it applies, and its results digest equals the one `cyberliquidity run` prints for the file. *Build a comparison from it* turns the file into a new comparison instead. Its disruptions become editable, and the interventions it applies are removed so that each response is compared on its own. Every change from the file is listed, and the Model tab shows the digests of both.
+- **Bundles.** The zip export holds:
+  - each run's exact scenario JSON, its results and its ledgers;
+  - a manifest with both digests for every run and the SHA-256 of every file;
+  - a `SHA256SUMS` file.
+
+  `cyberliquidity verify bundle.zip` (or `make verify B=bundle.zip`) checks every file against its hash, then re-runs every scenario, whose two digests must match the manifest. An archive larger than 256 MB, with more than 5,000 entries, or with a file that would unpack to more than 64 MB is refused before anything is unpacked.
+- **Engine version.** Version 0.5.0 changes no settlement rule, so the engine version stays 0.4.0 and every 0.4 results digest still reproduces. `SimulationResult.digest(engine_version=...)` lets the regression tests show that the current engine reproduces the recorded 0.1, 0.2 and 0.3 digests where the rules did not change.
+- **Integrity audit** (`cyberliquidity.audit`). Every run the app shows is re-checked from the outside with 12 checks: numbering, accounts, ledger replay, settlements, routes, capacity, credit, funding, offsetting, outcomes, hourly series and totals. It checks the bookkeeping, not whether the settlement rules chose these settlements; the differential tests below check that. The tests corrupt results in eight ways, and each must fail the audit: a stripped ledger, an edited outcome, a settlement moved into an hour in which its route was down, inflated capacity use, missing funding, a wrong credit peak, an edited hourly series, and a wrong total.
 - **Differential testing**: `tests/reference_model.py` re-implements sections 3, 4, 7.8 and 7.9 independently and naively, with recursive service evaluation, a literal rescan after every settlement, reserves and offsetting positions recomputed from scratch at every check, and plain dictionaries. The engine must match it on 300 seeded random scenarios (`cyberliquidity.generator`). These have random dependency graphs, capacities, schedules, disruptions with degradation and recovery, every intervention type, and both orderings and recycling rules. Three deliberately injected bugs in the 0.2 rules were each caught in 73–219 of the 300 scenarios. Of five injected bugs in the 0.3 rules, four were caught (in 5–56 scenarios each). The fifth changed only the tie-break between equally uncovered participants, which by property (i) of section 7.8 can matter only when capacity binds; a hand-built test covers that case.

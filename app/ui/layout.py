@@ -120,11 +120,17 @@ GLOSSARY = {
     "Run A / B / C": "A = baseline (no disruption). B = the same scenario with the disruption. C = run B plus one response.",
     "On time / delayed": "On time means settled by the end of the hour it was due. Delayed means settled later, or not at all "
                          "within the time window.",
-    "Held up directly": "The payment's route needs a service that the disruption took down or overloaded.",
-    "Contagion (held up indirectly)": "The payer's route works, but the payer is short of cash because money it was "
-                                      "expecting from others is itself delayed.",
-    "Contagion depth (steps)": "How many links the shortage travelled: step 1 waits for a payment that was held up "
-                               "directly, step 2 waits for a step-1 payment, and so on.",
+    "Extra delay": "How much later a payment is in run B than in run A. Only extra delay is attributed to the "
+                   "disruption; a payment that is just as late in run A is **pre-existing**.",
+    "Held up directly": "Later than in run A, and held at a service the disruption took down or slowed in those hours.",
+    "Congestion": "Later than in run A, held only by capacity that other payments used up (for example the backlog "
+                  "after the outage), at services the disruption did not slow.",
+    "Contagion (propagated)": "Later than in run A, and the payer was short of cash while money owed to it was late "
+                              "because of the disruption. The link is recorded evidence of waiting, not proof of a "
+                              "single cause.",
+    "Contagion depth (steps)": "How many recorded links back to a direct or congestion delay: step 1 waited for one of "
+                               "those, step 2 for a step-1 payment, and so on, each link no earlier than the one "
+                               "before it.",
     "Gridlock": "Payments that wait for each other in a circle: each payer needs the money another payer is waiting to send.",
     "Overdue value × hours": "The value of late payments multiplied by how many hours they were late. A measure of how "
                              "intense the disruption was, not a loss estimate.",
@@ -136,10 +142,13 @@ GLOSSARY = {
                                "amounts have to be covered.",
     "Payroll-protection reserve": "A treasury rule that holds back routine payments to keep cash for urgent ones (payroll, "
                                   "tax). It adds no money.",
-    "Liquidity backstop": "The smallest advance funding per business that makes lack of cash irrelevant in this run, "
-                          "found by exact search. Payments held up by a broken route stay late anyway.",
-    "Robustness check": "The same comparison repeated under ten changed assumptions (other timing, balances, capacity, "
-                        "settlement rules) to see whether the best response stays best.",
+    "Liquidity backstop": "The smallest advance funding per business that reproduces the schedule of the same run "
+                          "with an unlimited credit line, found by exact search. That schedule is one reference, not "
+                          "the best outcome liquidity can reach: with a shared capacity limit, a different funding can "
+                          "do better.",
+    "Robustness check": "The same comparison repeated under changed assumptions (other timing, balances, capacity, "
+                        "settlement rules, responses that deliver less), doing nothing included, to see whether the "
+                        "best response stays best. Changes are tested one at a time unless the combined check is run.",
     "Minimax regret": "Choosing the response whose worst shortfall against the best response, across all variants, is "
                       "smallest.",
     "Digest": "A fingerprint of a scenario or result. The same input always gives the same digest, so anyone can check "

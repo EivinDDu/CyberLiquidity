@@ -18,14 +18,28 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
+import re
 import sys
+import zipfile
 from pathlib import Path
 
 from .compare import compare
-from .engine import simulate
-from .export import bundle_zip, export_run, rows_to_csv, save_scenario, scenario_digest
-from .metrics import HEADLINE_METRICS, summarize
+from .engine import ENGINE_VERSION, simulate
+from .export import (
+    MAX_BUNDLE_BYTES,
+    bundle_entries,
+    bundle_zip,
+    export_run,
+    rows_to_csv,
+    run_files,
+    save_scenario,
+    scenario_digest,
+    verify_bundle,
+)
+from .metrics import HEADLINE_METRICS, LOWER_IS_BETTER, format_value, summarize
+from .metrics import metric as metric_def
 from .models import DISCLAIMER, Scenario
 from .safety import CLI_LIMITS, Limits, ScenarioInputError, parse_scenario
 from .sweep import OUTCOMES, buffer_sweep, liquidity_backstop
@@ -35,13 +49,7 @@ from .variants import stress
 def _format(value, kind: str, scenario: Scenario) -> str:
     if value is None:
         return "n/a"
-    if kind == "money":
-        return scenario.currency.format(value)
-    if kind == "money_hours":
-        return scenario.currency.format(value) + "·h"
-    if kind == "hours" and isinstance(value, float):
-        return f"{value:.2f}"
-    return str(value)
+    return format_value(value, kind, scenario.currency, unit=False)
 
 
 def _print_summary(summary: dict, scenario: Scenario) -> None:
@@ -71,8 +79,8 @@ def _load(path: str) -> Scenario:
         _refuse(path, exc.title, exc.problems + hint)
 
 
-def _refuse(path: str, title: str, problems: list[str]):
-    print(f"Scenario not loaded: {title}.", file=sys.stderr)
+def _refuse(path: str, title: str, problems: list[str], what: str = "Scenario not loaded"):
+    print(f"{what}: {title}.", file=sys.stderr)
     for line in problems:
         print(f"  - {line}", file=sys.stderr)
     raise SystemExit(2)
@@ -125,9 +133,97 @@ def cmd_compare(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_verify(args: argparse.Namespace) -> int:
+    """Check a run bundle from the app or ``compare --out``.
+
+    Every run is re-simulated from its ``scenario.json``: both digests must match the manifest, and every file of
+    the run must be byte-identical to the file a fresh run writes. That detects an edited table even if whoever
+    edited it also recomputed the SHA-256 list. The SHA-256 list then covers the remaining files (README, the
+    app's settings). What no check can show is that ``scenario.json`` itself is the scenario you were meant to get:
+    compare its digest with one received separately.
+    """
+    path = Path(args.bundle)
+    folder_name = re.compile(r"[A-Za-z0-9_\-][A-Za-z0-9_.\-]{0,127}")  # the names bundle_zip writes
+    refuse = {"what": "Bundle not checked"}
+    try:
+        if path.is_file() and path.stat().st_size > MAX_BUNDLE_BYTES:
+            raise ValueError(f"the archive is larger than {MAX_BUNDLE_BYTES // 2**20} MB")
+        data = path.read_bytes()
+        entries = bundle_entries(data)
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            document = json.loads(archive.read(entries["manifest.json"]).decode("utf-8"))
+            runs = document["runs"]
+            if not isinstance(runs, dict) or not runs or not all(isinstance(r, dict) for r in runs.values()):
+                raise ValueError("manifest.json lists no runs")
+            if not all(isinstance(f, str) and folder_name.fullmatch(f) for f in runs):
+                raise ValueError("manifest.json names a run folder that this tool never writes")
+            stored = {name: archive.read(info) for name, info in entries.items()
+                      if name.split("/", 1)[0] in runs and "/" in name}
+    except FileNotFoundError:
+        _refuse(args.bundle, f"There is no file at {args.bundle}", [], **refuse)
+    except IsADirectoryError:
+        _refuse(args.bundle, f"{args.bundle} is a folder, not a run bundle (.zip)", [], **refuse)
+    except PermissionError:
+        _refuse(args.bundle, f"{args.bundle} cannot be read (permission denied)", [], **refuse)
+    except (KeyError, TypeError, ValueError, zipfile.BadZipFile) as exc:
+        problem = (f"{exc} is missing" if isinstance(exc, KeyError) else
+                   "manifest.json does not have the expected structure" if isinstance(exc, TypeError) else str(exc))
+        _refuse(args.bundle, f"{path.name} is not a CyberLiquidity run bundle", [problem], **refuse)
+    print(DISCLAIMER)
+    problems = verify_bundle(data)
+    no_list = len(problems) == 1 and "no files_sha256 list" in problems[0]
+    if not problems:
+        print("Files: every file matches its SHA-256 in manifest.json.")
+    elif no_list:
+        print("Files: no SHA-256 list (bundles made before version 0.5.0 have none); the run files are checked "
+              "below by regenerating them, the other files are not checked.")
+    else:
+        print(f"Files: {len(problems)} problem(s): " + _printable("; ".join(problems[:5]))
+              + ("; ..." if len(problems) > 5 else ""))
+    environment = document.get("environment") if isinstance(document, dict) else None
+    made_with = environment.get("engine_version") if isinstance(environment, dict) else None
+    different = 0
+    for folder, run in runs.items():
+        text = stored.get(f"{folder}/scenario.json")
+        if text is None:
+            print(f"  {folder:<28} NOT CHECKED: scenario.json is missing")
+            different += 1
+            continue
+        try:
+            scenario = parse_scenario(text, _limits, source=f"{folder}/scenario.json")
+        except ScenarioInputError as exc:
+            print(f"  {folder:<28} NOT CHECKED: {_printable(exc.title)}")
+            different += 1
+            continue
+        result = simulate(scenario)
+        label = run.get("label") if isinstance(run.get("label"), str) else folder
+        fresh = run_files(result, label)
+        changed = [name for name, content in fresh.items() if stored.get(f"{folder}/{name}") != content.encode("utf-8")]
+        findings = []
+        if scenario_digest(scenario) != run.get("scenario_digest"):
+            findings.append("its scenario digest does not match the manifest")
+        if result.digest() != run.get("results_digest"):
+            findings.append("its results digest does not match the manifest")
+        if changed:
+            findings.append("differs from a fresh run: " + ", ".join(changed))
+        different += bool(findings)
+        print(f"  {folder:<28} " + ("DIFFERENT: " + "; ".join(findings) if findings else
+                                    f"reproduced: same digests, and all {len(fresh)} files identical to a fresh run"))
+    print(f"{len(runs) - different} of {len(runs)} runs reproduced exactly.")
+    if different and isinstance(made_with, str) and made_with != ENGINE_VERSION:
+        print(f"Note: the bundle was made with engine {_printable(made_with[:20])} and this is engine {ENGINE_VERSION}; "
+              "the engine version is part of the results digest.")
+    return 0 if (not problems or no_list) and not different else 1
+
+
+def _printable(text: str) -> str:
+    """Text from an archive, safe to print: no control or escape characters reach the terminal."""
+    return "".join(ch if ch.isprintable() else "?" for ch in text)
+
+
 def cmd_sweep(args: argparse.Namespace) -> int:
     scenario = _load(args.scenario)
-    grid = [scenario.currency.to_minor(float(x)) for x in args.grid.split(",") if x.strip()]
+    grid = [scenario.currency.to_minor(x.strip()) for x in args.grid.split(",") if x.strip()]
     participants = [p.strip() for p in args.participants.split(",") if p.strip()]
     result = buffer_sweep(stress(scenario), participants, grid, outcome=args.outcome)
     money = scenario.currency.format
@@ -138,8 +234,11 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         print(f"  {money(p.amount_each):>18} each  achieved={str(p.achieved):<5}  delayed={s['delayed_count']:>4}  "
               f"value-hours={money(s['overdue_value_hours'])}")
     print(result.verdict(money))
-    if result.route_limited:
-        print(f"Route-limited (not solvable by liquidity): {len(result.route_limited)} obligation(s)")
+    if result.unreachable:
+        print(f"Beyond any liquidity (no usable route when needed): {len(result.unreachable)} obligation(s)")
+    elif result.reference_delayed and not result.smallest_achieving:
+        print(f"Still delayed in the cash-unconstrained reference run (one schedule, not a bound): "
+              f"{len(result.reference_delayed)} obligation(s)")
     return 0
 
 
@@ -273,11 +372,12 @@ def cmd_robustness(args: argparse.Namespace) -> int:
         return 2
     labels = {iv.id: f"{INTERVENTION_LABELS[iv.type]} ({iv.id})" for iv in scenario.candidate_interventions}
     result = robustness(replace(scenario, disruptions=(), interventions=()), scenario.disruptions,
-                        plans_from_candidates(scenario), metric=args.metric, labels=labels)
-    money = scenario.currency.format
+                        plans_from_candidates(scenario), metric=args.metric, labels=labels, joint=args.joint)
+    unit = metric_def(args.metric)
     rows = []
     for v in result["variants"]:
-        row = {"variant": v["label"], "stress": money(v["stress_value"]), "best": "; ".join(v["best"])}
+        row = {"variant": v["label"], "stress": unit.format(v["stress_value"], scenario.currency),
+               "best": "; ".join(v["best"])}
         for key in result["plans"]:
             pct = v["reduction_pct"].get(key)
             row[key] = "–" if pct is None else f"{pct:.0f}%"
@@ -324,6 +424,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", help="directory for CSV/JSON exports")
     p.set_defaults(func=cmd_run)
 
+    p = sub.add_parser("verify", help="check a run bundle (.zip): file hashes, then re-run every scenario")
+    p.add_argument("bundle")
+    p.set_defaults(func=cmd_verify)
+
     p = sub.add_parser("compare", help="baseline vs stress vs each candidate intervention")
     p.add_argument("scenario")
     p.add_argument("--out", help="directory for exports and bundle.zip")
@@ -338,7 +442,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("brief", help="plain-language answer: delays, who runs short of cash, best intervention")
     p.add_argument("scenario")
-    p.add_argument("--metric", default="overdue_value_hours")
+    p.add_argument("--metric", default="overdue_value_hours", choices=LOWER_IS_BETTER)
     p.set_defaults(func=cmd_brief)
 
     p = sub.add_parser("backstop", help="exact per-participant pre-funding that makes cash non-binding")
@@ -366,7 +470,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("robustness", help="does the best candidate intervention stay best when assumptions change?")
     p.add_argument("scenario")
-    p.add_argument("--metric", default="overdue_value_hours")
+    p.add_argument("--metric", default="overdue_value_hours", choices=LOWER_IS_BETTER)
+    p.add_argument("--joint", action="store_true", help="also combine adverse changes (about twice the runs)")
     p.add_argument("--out", help="write the per-variant table as CSV")
     p.set_defaults(func=cmd_robustness)
 

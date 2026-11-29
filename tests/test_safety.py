@@ -11,7 +11,7 @@ import pytest
 from pydantic import ValidationError
 
 from cyberliquidity import simulate
-from cyberliquidity.audit import audit
+from cyberliquidity.audit import CHECKS, audit
 from cyberliquidity.cli import main
 from cyberliquidity.export import rows_to_csv
 from cyberliquidity.generator import random_scenario
@@ -218,12 +218,24 @@ def test_built_in_exports_are_unchanged_by_the_neutraliser():
 def test_audit_passes_on_built_in_runs(name):
     report = audit(simulate(stress(load(name))))
     assert report.ok and report.failures == () and report.summary().startswith("Integrity audit passed")
-    assert [c[0] for c in report.checks] == ["ledger replay", "numbering", "settlements", "totals"]
+    assert [c[0] for c in report.checks] == list(CHECKS) == [
+        "numbering", "accounts", "ledger replay", "settlements", "routes", "capacity", "credit", "funding", "offsetting",
+        "outcomes", "hourly series", "totals"]
 
 
 def test_audit_passes_on_random_networks():
     for seed in range(60):
         assert audit(simulate(random_scenario(seed))).ok, seed
+
+
+@pytest.mark.parametrize("name", BUILT_IN)
+def test_audit_passes_with_every_candidate_applied(name):
+    from cyberliquidity.variants import make_offsetting, with_intervention
+
+    s = load(name)
+    for iv in (*s.candidate_interventions, make_offsetting(id="audit_offsetting")):
+        report = audit(simulate(with_intervention(stress(s), iv)))
+        assert report.ok, (iv.id, report.failures)
 
 
 def _stressed():
@@ -259,7 +271,7 @@ def test_audit_detects_a_wrong_final_total():
     r = _stressed()
     r.totals["final_internal_cash"] += 1
     report = audit(r)
-    assert not report.ok and report.failures == ("totals: reported final cash differs from the replayed cash",)
+    assert not report.ok and report.failures == ("totals: reported final internal cash differs from the ledger",)
     assert report.summary().startswith("Integrity audit FAILED")
 
 

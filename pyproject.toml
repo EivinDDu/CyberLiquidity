@@ -1,13 +1,26 @@
 [build-system]
-requires = ["setuptools>=69"]
+requires = ["setuptools>=77"]  # 77+: SPDX licence expression (PEP 639)
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "cyberliquidity"
-version = "0.4.0"
+version = "0.5.0"
 description = "Deterministic research simulator linking cyber-operational service disruptions to payment delays and liquidity propagation (synthetic data only)."
 readme = "README.md"
 requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["operational resilience", "payment systems", "liquidity", "simulation", "synthetic data"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Office/Business :: Financial",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.13",
+    "Operating System :: OS Independent",
+]
 # The simulation engine itself depends only on Pydantic; the interface and the
 # experiment plot are optional extras so the engine can sit behind other frontends.
 dependencies = ["pydantic>=2.11,<3"]
@@ -19,6 +32,11 @@ dev = ["pytest>=8", "hypothesis>=6.100", "ruff>=0.15", "bandit>=1.8", "pip-audit
 
 [project.scripts]
 cyberliquidity = "cyberliquidity.cli:main"
+
+[project.urls]
+Repository = "https://github.com/EivinDDu/CyberLiquidity"
+Documentation = "https://github.com/EivinDDu/CyberLiquidity/blob/main/docs/MODEL.md"
+Changelog = "https://github.com/EivinDDu/CyberLiquidity/blob/main/CHANGELOG.md"
 
 [tool.setuptools.packages.find]
 where = ["src"]

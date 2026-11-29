@@ -15,10 +15,11 @@ from collections.abc import Sequence
 import plotly.offline
 
 from cyberliquidity import DISCLAIMER, ENGINE_VERSION
-from cyberliquidity.cascade import KIND_LABELS, Cascade
+from cyberliquidity.cascade import KIND_SHORT, Cascade
 from cyberliquidity.compare import Comparison
 from cyberliquidity.export import scenario_digest
 from cyberliquidity.metrics import HEADLINE_METRICS, RANKING_LABELS
+from cyberliquidity.metrics import metric as metric_def
 from cyberliquidity.sweep import BackstopResult
 
 from . import charts
@@ -68,12 +69,6 @@ def _fig(fig) -> str:
     return fig.to_html(full_html=False, include_plotlyjs=False, config={"displaylogo": False, "responsive": True})
 
 
-def _metric_kind(metric: str) -> str:
-    if metric.endswith("value_hours"):
-        return "money_hours"
-    return "money" if metric.endswith("_value") else "count"
-
-
 def build_report(comparison: Comparison, runs: dict[str, RunView], abc: Sequence[str], briefing_paragraphs: Sequence[str],
                  cascade: Cascade, backstop: BackstopResult | None, configuration: Sequence[str],
                  assumptions: Sequence[str], metric: str = "overdue_value_hours", robust: dict | None = None,
@@ -106,38 +101,46 @@ def build_report(comparison: Comparison, runs: dict[str, RunView], abc: Sequence
     parts.append("<h2>How far the disruption travelled (run B)</h2>")
     if cascade.by_generation:
         parts.append(_fig(charts.generation_bars(cascade, pal, cur)))
+    parts.append("<p class=\"small\">Each delayed payment is compared with the same scenario without the disruption "
+                 "(run A). Only payments that are later here count as delayed by the disruption; the mechanism is named "
+                 "only where the blocking records in those extra hours show it. A link is recorded evidence that one "
+                 "payment waited for another, not proof that it alone caused the delay.</p>")
     exposure = [x for x in cascade.participants.values() if x.cash_short or x.delayed_out_count]
     if exposure:
         parts.append(_table(
-            ["Participant", "Short of cash from hour", "Hours short", "Own route ever blocked", "Reached at step",
-             "Delayed payments out", "Delayed payments in", "Lowest balance"],
-            [[names[x.participant], x.first_cash_short_hour if x.cash_short else "–", x.cash_short_hours,
-              "yes" if x.route_blocked else "no", "–" if x.generation is None else x.generation,
-              f"{x.delayed_out_count} · {money(x.delayed_out_value)}", f"{x.delayed_in_count} · {money(x.delayed_in_value)}",
-              money(x.min_balance)]
+            ["Participant", "Short of cash from hour", "Hours short (without disruption)", "Held at a disrupted service",
+             "Reached at step", "Delayed payments out (later than without)", "Delayed payments in", "Lowest balance"],
+            [[names[x.participant], x.first_cash_short_hour if x.cash_short else "–",
+              f"{x.cash_short_hours} ({x.baseline_cash_short_hours})",
+              "yes" if x.route_blocked_by_disruption else "no", "–" if x.generation is None else x.generation,
+              f"{x.delayed_out_count} ({x.worse_out_count}) · {money(x.delayed_out_value)}",
+              f"{x.delayed_in_count} · {money(x.delayed_in_value)}", money(x.min_balance)]
              for x in sorted(exposure, key=lambda x: (x.first_cash_short_hour is None, x.first_cash_short_hour or 0, x.participant))],
             numeric=(1, 2, 4, 7)))
-    nodes = sorted(cascade.nodes.values(), key=lambda n: (-n.value_hours, n.obligation_id))[:40]
+    nodes = sorted(cascade.nodes.values(), key=lambda n: (-n.extra_value_hours, -n.value_hours, n.obligation_id))[:40]
     if nodes:
-        parts.append("<details><summary>Delayed obligations in run B (largest value × hours first)</summary>")
-        parts.append(_table(["Obligation", "Payer → recipient", "Purpose", "Amount", "Overdue h", "How", "Step", "Waiting for"],
+        parts.append("<details><summary>Delayed obligations in run B (largest extra value × hours first)</summary>")
+        parts.append(_table(["Obligation", "Payer → recipient", "Purpose", "Amount", "Overdue h (without disruption)",
+                             "Attribution", "Step", "Evidence from hour", "Waiting for"],
                             [[n.obligation_id, f"{names.get(n.payer, n.payer)} → {names.get(n.recipient, n.recipient)}",
-                              n.purpose, money(n.amount), n.overdue_hours, KIND_LABELS[n.kind].split(":")[0],
-                              "–" if n.generation is None else n.generation, ", ".join(n.parents[:3])] for n in nodes],
-                            numeric=(3, 4, 6)))
+                              n.purpose, money(n.amount), f"{n.overdue_hours} ({n.baseline_overdue_hours})", KIND_SHORT[n.kind],
+                              "–" if n.generation is None else n.generation,
+                              "–" if n.attributed_from is None else n.attributed_from, ", ".join(n.parents[:3])] for n in nodes],
+                            numeric=(3, 6, 7)))
         parts.append("</details>")
 
     parts.append("<h2>Interventions against the same stressed run</h2>")
     ranking = comparison.ranking(metric)
     parts.append(f"<p>Ranked by {html.escape(RANKING_LABELS.get(metric, metric))} (lower is less disruption). "
                  "This ranking describes this scenario under its assumptions only.</p>")
-    kind = _metric_kind(metric)
+    unit = metric_def(metric)
     label = RANKING_LABELS.get(metric, metric)
-    as_axis = (lambda v: cur.to_major(v)) if kind != "count" else (lambda v: v)
-    rows = [{"label": runs["B"].label, "kind": "stress", "value": as_axis(summaries["B"][metric]), "raw": summaries["B"][metric]}]
+    rows = [{"label": runs["B"].label, "kind": "stress", "value": unit.chart_value(summaries["B"][metric], cur),
+             "raw": summaries["B"][metric]}]
     for k in singles:
-        rows.append({"label": runs[k].label, "kind": runs[k].kind, "value": as_axis(summaries[k][metric]), "raw": summaries[k][metric]})
-    parts.append(_fig(charts.intervention_bars(rows, pal, label[:1].upper() + label[1:], lambda v: _fmt(v, kind, money))))
+        rows.append({"label": runs[k].label, "kind": runs[k].kind, "value": unit.chart_value(summaries[k][metric], cur),
+                     "raw": summaries[k][metric]})
+    parts.append(_fig(charts.intervention_bars(rows, pal, unit.axis_title(cur), lambda v: unit.format(v, cur))))
 
     def change(r: dict) -> str:
         if r["reduction_pct"] is None:
@@ -145,7 +148,7 @@ def build_report(comparison: Comparison, runs: dict[str, RunView], abc: Sequence
         return f"{abs(r['reduction_pct']):.0f}% higher (worse)" if r["reduction"] < 0 else f"{r['reduction_pct']:.0f}% lower"
 
     parts.append(_table(["Rank", "Intervention", label[:1].upper() + label[1:], "Change against B"],
-                        [[r["rank"], runs[r["run"]].label, _fmt(r["value"], kind, money), change(r)] for r in ranking],
+                        [[r["rank"], runs[r["run"]].label, unit.format(r["value"], cur), change(r)] for r in ranking],
                         numeric=(0, 2)))
     for k in singles:
         parts.append(f"<p><strong>{html.escape(runs[k].label)}</strong></p><ul>"
@@ -153,13 +156,16 @@ def build_report(comparison: Comparison, runs: dict[str, RunView], abc: Sequence
     if robust is not None and robust.get("metric") == metric and robust["variants"]:
         labels = robust_labels or robust.get("labels", {})
         parts.append("<h2>How robust is the ranking?</h2>")
-        parts.append("<p>The same comparison re-run with one assumption changed at a time. Each cell is the share of that "
-                     "variant's stress disruption removed (★ = best in the row). The variants are not weighted.</p>")
+        parts.append("<p>The same comparison re-run with assumptions changed" + (" one at a time and in adverse combinations"
+                     if robust.get("joint") else " one at a time") + ". Each cell is the share of that variant's stress "
+                     "disruption removed (★ = best in the row); doing nothing is one of the options. The variants are not "
+                     "weighted.</p>")
         parts.append(_fig(charts.robustness_heatmap(robust, labels, pal, cur)))
+        tolerance = f"{robust['materiality'] * 100:.0f}%"
         parts.append(_table(
-            ["Intervention", "Best (or within 1%)", "Largest shortfall against the best", "Makes it worse in"],
-            [[labels.get(k, k), f"{x['practical_wins']} of {x['tested']}", _fmt(x["max_regret"], kind, money),
-              f"{x['worsens_in']} of {x['tested']}"]
+            ["Option", f"Best (or within {tolerance})", "Largest shortfall against the best", "Makes it worse in"],
+            [[labels.get(k, k), f"{x['practical_wins']} of {x['tested']}", unit.format(x["max_regret"], cur),
+              "–" if k == "none" else f"{x['worsens_in']} of {x['tested']}"]
              for k, x in sorted(robust["summary"].items(), key=lambda kv: (kv[1]["max_regret"], kv[0]))],
             numeric=(2,)))
     packages = comparison.package_keys()
@@ -170,11 +176,11 @@ def build_report(comparison: Comparison, runs: dict[str, RunView], abc: Sequence
             x = comparison.interaction(k, metric)
             if x["combined_pct"] is not None:
                 prow.append([runs[k].label, f"{x['combined_pct']:.0f}%", f"{x['independent_pct']:.0f}%", x["verdict"],
-                             f"{money(x['gain_over_best_single'])}·h"])
+                             unit.format(x["gain_over_best_single"], cur)])
         parts.append(_table(["Combination", "Removed together", "Expected if independent", "In this run", "Gain over best single"],
                             prow, numeric=(1, 2, 4)))
     if backstop is not None:
-        parts.append("<h2>What liquidity can and cannot do</h2>")
+        parts.append("<h2>What liquidity does here</h2>")
         parts.append(f"<p>{_md(backstop.verdict(money))}</p>")
         if backstop.rows:
             parts.append(_table(["Participant", "Pre-funding needed", "Credit-line peak", "First draw (hour)", "Tight"],
@@ -185,7 +191,7 @@ def build_report(comparison: Comparison, runs: dict[str, RunView], abc: Sequence
     parts.append("<h2>Headline metrics</h2>")
     keys = list(abc) + [k for k in singles if k not in abc]
     parts.append(_table(["Metric", *[runs[k].label for k in keys]],
-                        [[label, *[_fmt(summaries[k].get(key), kind, money) for k in keys]] for key, label, kind in HEADLINE_METRICS]))
+                        [[label, *[_fmt(summaries[k].get(key), key, cur) for k in keys]] for key, label, _ in HEADLINE_METRICS]))
 
     parts.append("<h2>Key assumptions</h2><ul>" + "".join(f"<li>{_md(a)}</li>" for a in assumptions) + "</ul>")
     parts.append('<p class="small">The full model note is docs/MODEL.md in the CyberLiquidity repository.</p>')
@@ -206,13 +212,6 @@ def build_report(comparison: Comparison, runs: dict[str, RunView], abc: Sequence
     return page.encode("utf-8")
 
 
-def _fmt(value, kind: str, money) -> str:
-    if value is None:
-        return "–"
-    if kind == "money":
-        return money(value)
-    if kind == "money_hours":
-        return f"{money(value)}·h"
-    if kind == "hours":
-        return f"{value:.2f}" if isinstance(value, float) else str(value)
-    return f"{value:,}" if isinstance(value, int) else str(value)
+def _fmt(value, key: str, currency) -> str:
+    """A headline value without its unit word (the row label names it), money and value-hours with their unit."""
+    return "–" if value is None else metric_def(key).format(value, currency, unit=False)

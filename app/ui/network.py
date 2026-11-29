@@ -183,12 +183,14 @@ def _compact(minor: int, currency) -> str:
 def cascade_dot(cascade, result: SimulationResult, pal: Palette) -> str:
     """Contagion map, top to bottom: disruption -> payers hit directly -> recipients left short of cash -> ...
 
-    Edges are delayed payments aggregated by payer -> recipient and coloured by how they were
-    held up (direct = operational colour, propagated = cash-awaiting-inflows colour); labels
-    give value and count, tooltips the details. Participants that ran short of cash carry a
-    warning outline and the step at which the disruption reached them.
+    Edges are delayed payments aggregated by payer -> recipient and coloured by how the delay is attributed
+    against the run without the disruption (cyberliquidity.cascade): direct, congestion, contagion, later with
+    no recorded link, or pre-existing (dotted grey: at least as late without the disruption, so not part of
+    the disruption's spread). Labels give value and count, tooltips the details and the first hour the
+    evidence holds. Participants that ran short of cash carry a warning outline, the step at which the
+    disruption reached them and whether they were short without the disruption too.
     """
-    from .theme import KIND_CATEGORY
+    from .theme import kind_colour
 
     s = result.scenario
     names = s.names()
@@ -218,10 +220,16 @@ def cascade_dot(cascade, result: SimulationResult, pal: Palette) -> str:
         if x and x.cash_short:
             step = f" · step {x.generation}" if x.generation is not None else ""
             note = f"⚠ short of cash from h{x.first_cash_short_hour}{step}"
-            extra = "own routes worked" if x.indirect else "✕ also route-blocked"
+            if x.cash_short_in_baseline:
+                extra = "short without the disruption too"
+            elif x.route_blocked_by_disruption:
+                extra = "✕ also held at a disrupted service"
+            else:
+                extra = "no payment held at a disrupted service"
             colour, fill, width = pal.status["degraded"], pal.status_fill["degraded"], 2.4
         elif x and x.route_blocked:
-            note, extra = "✕ payments route-blocked", ""
+            note = "✕ payments held at a route" if x.route_blocked_by_disruption else "payments waited for capacity"
+            extra = ""
             colour, fill, width = pal.status["unavailable"], pal.status_fill["unavailable"], 2.0
         else:
             note, extra = "✓ never short of cash", ""
@@ -229,29 +237,38 @@ def cascade_dot(cascade, result: SimulationResult, pal: Palette) -> str:
         lines.append(f'"{_esc(pid)}" [label={_label(names.get(pid, pid), note, extra)}, shape=ellipse, style=filled, '
                      f'fillcolor="{fill}", color="{colour}", penwidth={width}];')
 
-    direct_by_payer: dict[str, list] = defaultdict(list)
-    for n in cascade.direct:
-        direct_by_payer[n.payer].append(n)
     roots = [f"root:{d.id}" for d in disruptions]
-    for payer, nodes in sorted(direct_by_payer.items()):
-        value = sum(n.amount for n in nodes)
-        label = _label(f"{len(nodes)} blocked · {_compact(value, s.currency)}")
-        tip = f"{len(nodes)} payment(s) by {names.get(payer, payer)} held at an unavailable or saturated route ({money(value)})"
-        for root in roots:
-            lines.append(f'"{_esc(root)}" -> "{_esc(payer)}" [label={label}, tooltip="{_esc(tip)}", '
-                         f'color="{pal.categories["operational_only"]}", penwidth=1.6, style=dashed];')
+    for kind, verb in (("direct", "held at a disrupted service"), ("congestion", "waiting for route capacity")):
+        by_payer: dict[str, list] = defaultdict(list)
+        for n in cascade.of_kind(kind):
+            by_payer[n.payer].append(n)
+        for payer, nodes in sorted(by_payer.items()):
+            value = sum(n.amount for n in nodes)
+            first = min(n.attributed_from for n in nodes if n.attributed_from is not None)
+            label = _label(f"{len(nodes)} {'blocked' if kind == 'direct' else 'queued'} · {_compact(value, s.currency)}")
+            tip = (f"{len(nodes)} payment(s) by {names.get(payer, payer)} {verb} ({money(value)}), "
+                   f"later than without the disruption from hour {first}")
+            for root in roots:
+                lines.append(f'"{_esc(root)}" -> "{_esc(payer)}" [label={label}, tooltip="{_esc(tip)}", '
+                             f'color="{kind_colour(pal, kind)}", penwidth=1.6, style={"dashed" if kind == "direct" else "dotted"}];')
 
     max_value = max((link["value"] for link in cascade.links), default=1)
     for link in cascade.links:
-        kind = "propagated" if "propagated" in link["kinds"] else link["kinds"][0]
-        colour = pal.categories[KIND_CATEGORY[kind]]
-        step = f"step {link['min_generation']}" if link["min_generation"] is not None else "unlinked"
+        kinds = link["kinds"]
+        kind = next(k for k in ("propagated", "direct", "congestion", "unexplained", "pre_existing") if k in kinds)
+        if link["min_generation"] is not None:
+            step = f"step {link['min_generation']}"
+        else:
+            step = "pre-existing (at least as late without the disruption)" if kind == "pre_existing" else "no recorded link"
+        since = f", evidence from hour {link['first_hour']}" if link["first_hour"] is not None else ""
         label = _label(f"{_compact(link['value'], s.currency)} · {link['count']}")
         tip = (f"{names.get(link['payer'], link['payer'])} → {names.get(link['recipient'], link['recipient'])}: "
-               f"{link['count']} delayed payment(s), {money(link['value'])}, {step}, up to {link['max_overdue_hours']} h overdue "
-               f"({', '.join(link['obligations'][:6])})")
+               f"{link['count']} delayed payment(s), {money(link['value'])}, {step}{since}, up to "
+               f"{link['max_overdue_hours']} h overdue; {money(link['extra_value_hours'])}·h more overdue value × hours "
+               f"than without the disruption ({', '.join(link['obligations'][:6])})")
         width = 1.2 + 3.0 * link["value"] / max_value
+        style = ", style=dotted" if kind == "pre_existing" else ""
         lines.append(f'"{_esc(link["payer"])}" -> "{_esc(link["recipient"])}" [label={label}, tooltip="{_esc(tip)}", '
-                     f'color="{colour}", penwidth={width:.2f}];')
+                     f'color="{kind_colour(pal, kind)}", penwidth={width:.2f}{style}];')
     lines.append("}")
     return "\n".join(lines)

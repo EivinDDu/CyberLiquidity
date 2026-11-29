@@ -84,7 +84,7 @@ def test_buffer_sweep_reports_smallest_tested_buffer(three):
     sweep = buffer_sweep(stress(three), ["B"], [0, 50, 100, 150], outcome="selected_payers_on_time")
     assert [(p.amount_each, p.achieved) for p in sweep.points] == [(0, False), (50, False), (100, True), (150, True)]
     assert sweep.smallest_achieving.amount_each == 100
-    assert "Not a proven minimum" in sweep.verdict(str)
+    assert "Only the grid values were tested" in sweep.verdict(str)
 
 
 def test_buffer_sweep_flags_outcomes_liquidity_cannot_reach(three):
@@ -92,4 +92,5 @@ def test_buffer_sweep_flags_outcomes_liquidity_cannot_reach(three):
     assert sweep.smallest_achieving is None and not sweep.reference_achieves
     assert [x["obligation_id"] for x in sweep.route_limited] == ["O1"]  # A's route is down whatever the cash
     assert sweep.route_limited[0]["operational_reasons"] == [SU]
-    assert "not achievable by liquidity" in sweep.verdict(str)
+    assert [x["obligation_id"] for x in sweep.unreachable] == ["O1"]  # no usable route in its due hour
+    assert sweep.verdict(str).startswith("No amount of liquidity can achieve this outcome")

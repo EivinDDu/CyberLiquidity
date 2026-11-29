@@ -2,8 +2,11 @@
 PY ?= python3.13
 VENV := .venv
 BIN := $(VENV)/bin
+# Stamp files: make reinstalls when requirements*.txt or pyproject.toml are newer (for example after git pull).
+SETUP_STAMP := $(VENV)/.make-setup
+DEV_STAMP := $(VENV)/.make-dev
 
-.PHONY: help setup dev app test lint audit bench experiment brief robustness clean-runs
+.PHONY: help setup dev app test lint audit verify bench experiment brief robustness clean-runs
 
 help:
 	@echo "make setup       create .venv and install pinned dependencies + the package"
@@ -12,23 +15,30 @@ help:
 	@echo "make test        run the full test suite"
 	@echo "make lint        ruff lint and bandit security scan"
 	@echo "make audit       check the pinned dependencies for known vulnerabilities (needs internet)"
+	@echo "make verify B=x  check a run bundle: file hashes, then re-run every scenario in it"
 	@echo "make bench       time the engine on seven workloads"
 	@echo "make experiment  rerun both research experiments (redundancy vs liquidity; gridlock and hoarding)"
 	@echo "make brief       print the plain-language answer for the default scenario"
 	@echo "make robustness  does the best intervention stay best? (circular-trade scenario)"
 
-$(BIN)/streamlit:
-	$(PY) -m venv $(VENV)
+$(SETUP_STAMP): requirements.txt pyproject.toml
+	test -x $(BIN)/python || $(PY) -m venv $(VENV)
 	$(BIN)/python -m pip install --upgrade pip
 	$(BIN)/python -m pip install -r requirements.txt
 	$(BIN)/python -m pip install -e .
+	touch $(SETUP_STAMP)
 
-setup: $(BIN)/streamlit
+setup: $(SETUP_STAMP)
 
-$(BIN)/ruff: $(BIN)/streamlit
+$(DEV_STAMP): requirements-dev.txt $(SETUP_STAMP)
 	$(BIN)/python -m pip install -r requirements-dev.txt
+	touch $(DEV_STAMP)
 
-dev: $(BIN)/ruff
+dev: $(DEV_STAMP)
+
+verify: setup
+	@test -n "$(B)" || (echo "usage: make verify B=path/to/bundle.zip" && exit 2)
+	$(BIN)/cyberliquidity verify "$(B)"
 
 app: setup
 	$(BIN)/streamlit run app/streamlit_app.py

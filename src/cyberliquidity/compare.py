@@ -12,6 +12,7 @@ from typing import Any
 
 from .engine import CASH_REASON, OPERATIONAL_REASONS, SimulationResult, Status, simulate
 from .metrics import LOWER_IS_BETTER, summarize
+from .metrics import metric as metric_def
 from .models import (
     BackupRouteIntervention,
     CreditLineIntervention,
@@ -74,21 +75,30 @@ def package_label(interventions: Sequence[Intervention]) -> str:
 
 
 def compare(scenario: Scenario, interventions: Sequence[Intervention] | None = None,
-            packages: Sequence[Sequence[Intervention]] = ()) -> Comparison:
+            packages: Sequence[Sequence[Intervention]] = (), exact: bool = False) -> Comparison:
     """Run A (baseline), B (stress), B + each intervention separately, and B + each package.
 
     A package applies several interventions together; its members are also run alone
     so that the combined effect can be compared with the separate ones.
+
+    By default B is the scenario's disruptions with **no** intervention, so that every
+    candidate is compared on its own (interventions the scenario applies are removed).
+    ``exact=True`` keeps them: B is then the scenario exactly as given, the run that
+    ``cyberliquidity run`` simulates (same results digest), and each C run adds one
+    intervention on top of it. A is always the scenario with no disruption and no
+    intervention.
     """
     chosen = list(scenario.candidate_interventions if interventions is None else interventions)
     for package in packages:
         for iv in package:
             if all(iv.id != c.id for c in chosen):
                 chosen.append(iv)
-    runs = {"A": simulate(baseline(scenario)), "B": simulate(stress(scenario))}
-    labels = {"A": "A · Baseline (no disruption)", "B": "B · Stress (disruption, no intervention)"}
+    stressed = scenario if exact else stress(scenario)
+    runs = {"A": simulate(baseline(scenario)), "B": simulate(stressed)}
+    labels = {"A": "A · Baseline (no disruption)",
+              "B": ("B · As in the file (disruption and the interventions it applies)" if exact and scenario.interventions
+                    else "B · Stress (disruption, no intervention)")}
     by_key: dict[str, Intervention] = {}
-    stressed = stress(scenario)
     for iv in chosen:
         key = run_key(iv)
         runs[key] = simulate(with_intervention(stressed, iv))
@@ -166,6 +176,7 @@ def interaction(summaries: dict[str, dict[str, Any]], metric: str, members: Sequ
 def describe_package(comparison: Comparison, key: str, metric: str = "overdue_value_hours") -> list[str]:
     s, v = comparison.summaries["B"], comparison.summaries[key]
     money = comparison.base.currency.format
+    unit = metric_def(metric)
     x = comparison.interaction(key, metric)
     names = [INTERVENTION_LABELS[iv.type].lower() for iv in comparison.packages[key]]
     lines = [
@@ -183,7 +194,7 @@ def describe_package(comparison: Comparison, key: str, metric: str = "overdue_va
     )
     if x["verdict"] == "complementary":
         lines.append("Each covers delays the other leaves, for example liquidity bridging the hours before a backup "
-                     "is active while the backup restores upstream payments that liquidity cannot.")
+                     "is active while the backup reroutes payments whose own route is down.")
     elif x["verdict"] == "overlapping":
         lines.append("They partly remove the same delays, so the second adds less on top of the first than it "
                      "achieves alone.")
@@ -193,8 +204,8 @@ def describe_package(comparison: Comparison, key: str, metric: str = "overdue_va
     elif x["verdict"] == "less harmful together":
         lines.append("One of them makes the disruption worse on its own; alongside the other it does less damage, "
                      "because the other removes much of what it would make worse.")
-    lines.append(f"Gain over the best single intervention: {money(x['gain_over_best_single'])}·h "
-                 f"({' and '.join(names)}).")
+    lines.append(f"Gain over the best single intervention: {unit.format(x['gain_over_best_single'], comparison.base.currency)} "
+                 f"of {unit.phrase} ({' and '.join(names)}).")
     return lines
 
 
@@ -326,8 +337,8 @@ def describe_effect(stress_run: SimulationResult, variant: SimulationResult, iv:
                                  if o.delayed and any(r in OPERATIONAL_REASONS for r in o.reason_hours)]
         if remaining_operational:
             lines.append(
-                f"Not addressed by liquidity: {len(remaining_operational)} obligation(s) worth "
-                f"{money(sum(o.amount for o in remaining_operational))} were still held at an unavailable or saturated route."
+                f"Still held at an unavailable or saturated route with this buffer: {len(remaining_operational)} "
+                f"obligation(s) worth {money(sum(o.amount for o in remaining_operational))}."
             )
 
     elif isinstance(iv, BackupRouteIntervention):
@@ -390,16 +401,18 @@ def describe_effect(stress_run: SimulationResult, variant: SimulationResult, iv:
                              f"({names.get(fixed[0].payer, fixed[0].payer)} → {names.get(fixed[0].recipient, fixed[0].recipient)}).")
         else:
             lines.append(
-                "No batch could be formed: no set of queued payments was covered by its participants' own cash, so there "
-                "was no gridlock to resolve. The delays here need money that someone does not have, or a working route."
+                "The configured offsetting rule formed no batch in any hour. It is a greedy search: each hour it starts "
+                "from all queued payments and drops payments until the rest is covered, so it tests one candidate set; "
+                "another set might still have offset (docs/MODEL.md section 7.8). This does not show that there was "
+                "no gridlock."
             )
         lines.append(f"Value-hours blocked by insufficient cash: {money(cash_s)}·h → {money(cash_v)}·h.")
         if op_s:
             lines.append(f"Value-hours blocked by unavailable services or exhausted capacity: {money(op_s)}·h → "
                          f"{money(op_v)}·h. Offsetting cannot settle a payment whose route is down.")
         if v["overdue_value_hours"] > s["overdue_value_hours"]:
-            lines.append("Offsetting made this run worse: settling a batch moved cash between participants in a way "
-                         "that left later payments unfunded (settlement is path-dependent in this model).")
+            lines.append("Offsetting made this run worse: after a batch moved cash between participants, later payments "
+                         "went unfunded that settled without it (settlement is path-dependent in this model).")
 
     elif isinstance(iv, PriorityReserveIntervention):
         covered = len(iv.participants) if iv.participants is not None else len(variant.scenario.participants)
@@ -416,13 +429,13 @@ def describe_effect(stress_run: SimulationResult, variant: SimulationResult, iv:
             lines.append(
                 f"{v['reserve_held_count']} routine payment(s) worth {money(v['reserve_held_value'])} were held back in at "
                 f"least one hour although the payer could have funded them ({money(v['reserve_held_value_hours'])}·h). "
-                "Their recipients waited for that money."
+                "Their recipients waited longer for that money."
             )
         if v["overdue_value_hours"] > s["overdue_value_hours"]:
             lines.append(
                 f"Across the network the rule made the disruption worse ({_pct_change(s['overdue_value_hours'], v['overdue_value_hours'])}): "
                 f"participants short of cash {s['participants_cash_short_count']} → {v['participants_cash_short_count']}. "
-                "The routine payments it held back were other participants' incoming money, so their shortfalls grew."
+                "The routine payments it held back are other participants' incoming money."
             )
 
     elif isinstance(iv, FasterRecoveryIntervention):

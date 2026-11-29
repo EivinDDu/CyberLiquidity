@@ -10,7 +10,7 @@ Two questions, both asked of fully synthetic scenarios:
    else? Does a rule that helps a firm acting alone still help when every firm uses it?
 
 Scenarios: scenarios/cluster_gridlock_48h.json (circular trade on one industrial estate)
-and scenarios/default_72h.json (a one-directional supply chain), plus 300 random
+and scenarios/default_72h.json (a supply chain where money mostly flows one way), plus 300 random
 structural scenarios from the test generator, to see how often each effect appears
 across very different structures. That share describes the generated test structures,
 not the likelihood of anything in real payment systems.
@@ -306,11 +306,12 @@ def findings_markdown(a: dict, config: dict) -> str:
         "",
         "  With too little cash, the participants who end the ring as net payers cannot cover even their net "
         "positions: the greedy rule removes their payments, the ring unravels and nothing settles (0%). With ample "
-        "cash, firms pay one another directly and there is no gridlock left to resolve. Offsetting helps only "
+        "cash, firms pay one another directly and offsetting removes nothing more. Offsetting helps only "
         "in a middle band.",
-        f"- **One-directional supply chain:** across all {a['chain_runs']} tested combinations of balance factor, "
-        f"recycling rule and outage duration, offsetting formed {a['chain_batches']} batches. Its delays come from "
-        "routes that are down and from cash that is genuinely missing, not from payments waiting for one another.",
+        f"- **Supply chain:** across all {a['chain_runs']} tested combinations of balance factor, "
+        f"recycling rule and outage duration, the offsetting rule formed {a['chain_batches']} batches. The rule is "
+        "greedy: finding no batch does not show that no group of payments could have been settled together "
+        "(section 7.8 of the model note).",
         f"- **Across {a['random_n']} random test structures:** offsetting formed at least one batch in "
         f"{a['random_offsetting_batches']}; the disruption was lower in {a['random_offsetting']['lower']}, unchanged in "
         f"{a['random_offsetting']['unchanged']} and higher in {a['random_offsetting']['higher']}. Settlement is path-dependent: "

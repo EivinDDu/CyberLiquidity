@@ -119,7 +119,7 @@ def test_gridlock_experiment_reproduces_its_findings(tmp_path):
                                                     "findings.md"}
     c = a["cluster_configured"]
     assert c["within_step"]["reduction_pct"] == 37.91 and c["within_step"]["liquidity_saved"] == 7_200_000
-    assert a["chain_batches"] == 0  # no gridlock in the one-directional supply chain
+    assert a["chain_batches"] == 0  # the greedy rule forms no batch in the supply chain (not a proof of no gridlock)
     within = dict((f, pct) for f, pct, _ in a["cluster_by_factor"]["within_step"])
     assert within[0.5] == within[3.0] == 0 and within[1.0] > 0  # only a middle band of cash
     assert a["reserve_worse"] == 27 and a["reserve_stress_runs"] == 28

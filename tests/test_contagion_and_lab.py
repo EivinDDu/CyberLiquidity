@@ -43,7 +43,7 @@ def test_cascade_depth_in_the_high_value_channel_case():
     assert set(c.indirectly_affected()) == {"meridian", "silverfern", "thistle", "copperleaf"}
 
 
-def test_gridlock_without_an_operational_origin_is_unlinked():
+def test_gridlock_without_a_disruption_is_pre_existing():
     # P and Q each owe the other 100 with no cash; nothing is disrupted, and no netting exists.
     data = tiny(obligations=[
         {"id": "pq", "payer": "P", "recipient": "Q", "amount": 100, "due_hour": 1, "routes": ["r"]},
@@ -51,9 +51,10 @@ def test_gridlock_without_an_operational_origin_is_unlinked():
     ])
     data["participants"][0]["initial_balance"] = 0
     c = analyse_cascade(simulate(Scenario.model_validate(data)))
-    assert {n.kind for n in c.nodes.values()} == {"unlinked"} and c.max_generation is None
-    assert c.by_generation == [{"generation": None, "kind": "unlinked", "count": 2, "value": 200,
-                                "value_hours": 200 * 5, "payers": ["P", "Q"]}]
+    assert {n.kind for n in c.nodes.values()} == {"pre_existing"} and c.max_generation is None
+    assert c.by_generation == [{"generation": None, "kind": "pre_existing", "kinds": ["pre_existing"], "count": 2,
+                                "value": 200, "value_hours": 200 * 5, "extra_value_hours": 0, "payers": ["P", "Q"]}]
+    assert c.summary()["worse_count"] == 0 and not c.worse
 
 
 def test_criticality_scan_ranks_services_and_flags_common_mode_backups():
@@ -121,8 +122,9 @@ def test_briefing_answers_the_central_question_from_recorded_results():
     text = "\n".join(briefing(c, backstop=liquidity_backstop(stress(st))))
     assert "North High-Value Channel is unavailable for 12 h from hour 31" in text
     assert f"**{c.summaries['B']['delayed_count']} of 138 payments are delayed**" in text
-    assert "up to 4 steps away from the outage" in text
-    assert "Meridian Distribution (from hour 32)" in text and "None of them lost a payment route" in text
+    assert "up to 4 steps away from a direct delay" in text
+    assert "Meridian Distribution (from hour 32)" in text
+    assert "None of them had a payment held at a service the disruption affected" in text
     assert "Most effective single intervention in this run" in text and "Backup payment provider (85% lower)" in text
     assert "Synthetic scenario" in text and "not economic loss" in text
     assert " loss " not in text.replace("not economic loss", "")

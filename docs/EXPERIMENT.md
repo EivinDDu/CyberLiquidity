@@ -122,10 +122,10 @@ Version 1 of this experiment had two cases and three interventions. Version 2 ad
 - **Case 2, 12 h:** the EUR 20k-per-firm credit line drew EUR 12,000 at peak; the equal-outcome buffer pre-positioned EUR 240,000.
 - **Case 1, 12 h:** it drew EUR 4,300 at peak.
 
-**Targeting matters more than size.** The exact backstop finds the smallest hour-0 pre-funding that reproduces the unlimited-liquidity outcome. Each one was found by search and re-checked by simulation (`backstop.csv`).
+**Targeting matters more than size.** The exact backstop finds a locally smallest hour-0 pre-funding that reproduces the schedule of the same run with unlimited credit. Each one was found by search and re-checked by simulation (`backstop.csv`).
 
 - **Case 2, outages up to 24 h:** EUR 12,000 to one firm (Meridian, the top of the chain) achieves exactly what unlimited liquidity for everyone achieves: 52% at 4 h, 67% at 12 h and 73% at 24 h. That is also what the untargeted EUR 240,000 buffer achieves, so twenty times less liquidity, placed at the right firm, does the same.
-- **Cases 1 and 3, up to 24 h:** at most EUR 1,300 to one firm is ever useful. Everything else is route-limited: 33 and 48 obligations respectively stay delayed whatever the liquidity.
+- **Cases 1 and 3, up to 24 h:** at most EUR 1,300 to one firm reproduces the unlimited-credit schedule. In that reference schedule 33 and 48 obligations respectively are still delayed. That is what unlimited credit does in this run, not a bound on what any funding could do: section 7.5 of the model note shows a case where a different funding does better.
 
 **Combining a backup with a buffer works, but the two partly overlap.** In case 2 the combination is the best option at every duration from 6 h (79–98%); at 4 h it is a close second to faster recovery (64% vs 65%). From 4 h to 24 h it removes 1.7–4.9 percentage points *less* than two independent interventions would. The buffer covers the hours before the backup activates, and the backup then restores the upstream payment that the buffer was covering for. In cases 1 and 3 the buffer adds nothing, so the pair is roughly independent by construction.
 
@@ -197,7 +197,7 @@ A test reruns the experiment and checks that every CSV file and `findings.md` ma
 
 ### Design
 
-- **Scenarios.** `scenarios/cluster_gridlock_48h.json` is a circular-trade cluster: eight firms on one industrial estate buy from, rent from and deliver to one another, and the suppliers pay one another round a ring (model note, section 11). `scenarios/default_72h.json` is a one-directional supply chain. Both are stressed by their configured 12-hour cloud outage from hour 32.
+- **Scenarios.** `scenarios/cluster_gridlock_48h.json` is a circular-trade cluster: eight firms on one industrial estate buy from, rent from and deliver to one another, and the suppliers pay one another round a ring (model note, section 11). `scenarios/default_72h.json` is a supply chain in which money mostly flows one way (a few payments, such as loan repayments, flow back, so it does contain cycles). Both are stressed by their configured 12-hour cloud outage from hour 32.
 - **Offsetting grid.** Every opening balance scaled by 0.5, 0.75, 0.9, 1, 1.25, 1.5, 2 or 3; within-step or next-step recycling; outages of 4, 8, 12 or 24 h. Offsetting is active from hour 0.
 - **Reserve sweep.** Every firm applies the rule; it protects priority 1 (payroll, tax, loan repayments) or priorities 1 and 2; look-ahead windows of 1, 2, 4, 8, 12, 24 and 48 h. Run both with the outage (stress) and without it (baseline).
 - **One firm alone against every firm.** Under stress, each firm with urgent payments applies the rule on its own (priority 1, 24 h look-ahead). Its own urgent payments are compared with no rule and with every firm applying the same rule.
@@ -220,7 +220,7 @@ A test reruns the experiment and checks that every CSV file and `findings.md` ma
 - **Too little cash:** the ring's net payers cannot cover even their net positions. The greedy rule removes their payments, the ring unravels and no batch forms, although the ring stays stuck until the outage ends.
 - **Ample cash (3×):** the firms pay one another directly in the hour the ring falls due. There is no gridlock left to resolve.
 
-**In the one-directional supply chain, offsetting never forms a batch**, in all 64 tested combinations of balance factor, recycling rule and outage duration. Its delays come from routes that are down and from cash that is genuinely missing, not from payments waiting for one another.
+**In the supply chain, the offsetting rule never forms a batch**, in all 64 tested combinations of balance factor, recycling rule and outage duration. The rule is greedy (model note, section 7.8): finding no batch does not show that no group of payments could have been settled together.
 
 **Across the 300 random structures**, offsetting formed at least one batch in 78. The disruption was lower in 77, unchanged in 222 and higher in 1. That one case shows that settlement is path-dependent: settling a batch early can move cash away from a participant that needed it for a later payment.
 
@@ -260,7 +260,7 @@ Whether a firm's own reserve protects its payroll depends on what everyone else 
 
 Within this model:
 
-1. **Gridlock needs a particular structure.** Offsetting matters when payments form cycles in which nobody holds enough cash to start, but every participant's *net* position is affordable. A one-directional supply chain has no such cycles, so its delays need cash or working routes instead.
+1. **Gridlock needs a particular structure.** Offsetting matters when payments form cycles in which nobody holds enough cash to start, but every participant's *net* position is affordable. In the supply chain, where money mostly flows one way, the greedy rule found no such batch; it is not shown that none exists.
 2. **Liquidity-saving and liquidity are partly substitutes.** With more cash the ring clears on its own; with a targeted buffer at its source (Birch), offsetting adds nothing on top (`cluster_pairs.csv`).
 3. **Individually sensible hoarding is collectively costly.** The payments one firm holds back are another firm's incoming money. In these runs the rule usually moved delay from urgent payments to everything else, and sometimes failed even the urgent payments.
 

@@ -9,11 +9,138 @@ from __future__ import annotations
 
 import json
 import math
+import re
+from dataclasses import dataclass
 from typing import Any
 
 from .engine import CASH_REASON, CATEGORIES, Mechanism, Reason, SimulationResult, Status
 
-# Metrics where a lower value means less payment disruption (usable for rankings).
+# ------------------------------------------------------------- metric registry
+# One definition per metric, used by every surface (app tiles and tables, charts, tooltips, the HTML
+# report, the CLI and the plain-language briefing), so that a value is always shown with its own unit.
+# ``dimension`` decides the unit and the formatting:
+#   count        a number of things (``noun``: payments, participants)
+#   money        an amount in minor currency units, shown in the scenario's currency
+#   money_hours  value x hours overdue, shown as currency·h
+#   count_hours  obligations x hours overdue, shown as payment-hours
+#   hours        a duration in hours
+#   hour         an hour of the horizon (a point in time)
+
+DIMENSIONS = ("count", "money", "money_hours", "count_hours", "hours", "hour")
+_TRAILING_BRACKET = re.compile(r" \((?:count|value|h|disruption intensity)\)$")
+
+
+def format_value(value: Any, dimension: str, currency: Any, unit: bool = True, noun: str = "payments",
+                 signed: bool = False) -> str:
+    """``value`` formatted for its dimension (``currency`` is a ``models.Currency``)."""
+    if value is None:
+        return "–"
+    sign = "+" if signed and value > 0 else ""
+    if dimension == "money":
+        return sign + currency.format(value)
+    if dimension == "money_hours":
+        return sign + currency.format(value) + "·h"
+    if dimension == "hours":
+        text = f"{value:.2f}" if isinstance(value, float) else f"{value:,}"
+        return sign + text + (" h" if unit else "")
+    if dimension == "hour":
+        return str(value)
+    text = f"{value:,}" if isinstance(value, (int, float)) else str(value)
+    if dimension == "count_hours":
+        return sign + text + (f" {noun[:-1] if noun.endswith('s') else noun}-hours" if unit else "")
+    return sign + text + (f" {noun}" if unit and noun else "")
+
+
+@dataclass(frozen=True)
+class MetricDef:
+    key: str
+    title: str  # for headings and table rows, e.g. "Overdue value × hours"
+    phrase: str  # lowercase, for sentences, e.g. "overdue value × hours"
+    dimension: str
+    lower_is_better: bool | None = None  # None: not used to rank interventions
+    noun: str = "payments"  # what a count counts
+    help: str = ""
+
+    def unit(self, currency: Any) -> str:
+        return {"count": self.noun, "money": currency.code, "money_hours": f"{currency.code}·h",
+                "count_hours": f"{self.noun[:-1] if self.noun.endswith('s') else self.noun}-hours",
+                "hours": "h", "hour": "hour"}[self.dimension]
+
+    def format(self, value: Any, currency: Any, unit: bool = True, signed: bool = False) -> str:
+        return format_value(value, self.dimension, currency, unit=unit, noun=self.noun, signed=signed)
+
+    def chart_value(self, value: Any, currency: Any) -> Any:
+        """The number a chart plots: money in major units (exact values stay in the tables)."""
+        if value is None:
+            return None
+        return currency.to_major(value) if self.dimension in ("money", "money_hours") else value
+
+    @property
+    def short(self) -> str:
+        """The title without a trailing unit or qualifier in brackets, e.g. "Overdue value × hours"."""
+        return _TRAILING_BRACKET.sub("", self.title).replace(" x ", " × ")
+
+    def axis_title(self, currency: Any) -> str:
+        return f"{self.short} ({self.unit(currency)})"
+
+    @property
+    def is_money(self) -> bool:
+        return self.dimension in ("money", "money_hours")
+
+
+def _m(key: str, title: str, phrase: str, dimension: str, lower: bool | None = None, noun: str = "payments",
+       help: str = "") -> MetricDef:
+    if dimension not in DIMENSIONS:
+        raise ValueError(f"unknown dimension {dimension!r} for metric {key!r}")
+    return MetricDef(key, title, phrase, dimension, lower, noun, help)
+
+
+_DEFINITIONS = (
+    _m("on_time_count", "Settled on time (count)", "payments settled on time", "count"),
+    _m("on_time_value", "Settled on time (value)", "value settled on time", "money"),
+    _m("late_count", "Settled late (count)", "obligations settled late", "count", True),
+    _m("late_value", "Settled late (value)", "value settled late", "money"),
+    _m("unsettled_count", "Unsettled at horizon (count)", "obligations unsettled at the horizon", "count", True),
+    _m("unsettled_value", "Unsettled at horizon (value)", "value unsettled at the horizon", "money", True),
+    _m("peak_overdue_value", "Peak outstanding overdue value", "peak overdue value", "money", True),
+    _m("peak_overdue_hour", "Hour of peak overdue value", "hour of the peak overdue value", "hour"),
+    _m("overdue_value_hours", "Overdue value x hours (disruption intensity)", "overdue value × hours", "money_hours", True,
+       help="Sum over hours of the overdue value: a disruption-intensity measure, not a loss."),
+    _m("mean_delay_settled_h", "Mean delay of completed payments (h)", "mean delay of completed payments", "hours"),
+    _m("p90_delay_settled_h", "90th percentile delay of completed payments (h)",
+       "90th percentile delay of completed payments", "hours"),
+    _m("max_delay_settled_h", "Longest delay of a completed payment (h)", "longest delay of a completed payment", "hours"),
+    _m("blocked_service_unavailable_count", "Obligations ever blocked by an unavailable service",
+       "obligations ever blocked by an unavailable service", "count"),
+    _m("blocked_capacity_count", "Obligations ever blocked by exhausted capacity",
+       "obligations ever blocked by exhausted capacity", "count"),
+    _m("blocked_cash_count", "Obligations ever blocked by insufficient cash",
+       "obligations ever blocked by insufficient cash", "count"),
+    _m("participants_cash_short_count", "Participants with a cash-blocked payment", "participants short of cash", "count",
+       noun="participants"),
+    _m("backlog_hours_to_clear", "Hours to clear the overdue backlog after the outage",
+       "hours to clear the backlog after the outage", "hours"),
+    _m("settled_via_backup_count", "Payments settled via a backup route", "payments settled via a backup route", "count"),
+    _m("intervention_funding", "Pre-funded liquidity supplied (buffers)", "pre-funded liquidity supplied", "money"),
+    _m("credit_peak_total", "Credit line usage (sum of participants' peak draws)", "credit line usage", "money"),
+    _m("urgent_delayed_count", "Priority-1 payments delayed (e.g. payroll, tax)",
+       "delayed priority-1 payments (e.g. payroll, tax)", "count", True),
+    _m("settled_via_offsetting_count", "Payments settled by multilateral offsetting",
+       "payments settled by multilateral offsetting", "count"),
+    _m("offsetting_liquidity_saved", "Liquidity saved by offsetting (gross settled − net cash moved)",
+       "liquidity saved by offsetting", "money"),
+    _m("reserve_held_count", "Payments held back by a reserve rule although they could be funded",
+       "payments held back by a reserve rule", "count"),
+    # ranking metrics that are not headline rows
+    _m("delayed_count", "Delayed obligations (late or unsettled)", "number of delayed obligations", "count", True),
+    _m("delayed_value", "Delayed value (late or unsettled)", "delayed value", "money", True),
+    _m("overdue_obligation_hours", "Overdue obligation-hours", "overdue obligation-hours", "count_hours", True),
+    _m("urgent_overdue_value_hours", "Overdue value × hours of priority-1 payments",
+       "overdue value × hours of priority-1 payments", "money_hours", True),
+)
+METRICS: dict[str, MetricDef] = {m.key: m for m in _DEFINITIONS}
+
+# Metrics where a lower value means less payment disruption (usable for rankings), in display order.
 LOWER_IS_BETTER = (
     "overdue_value_hours",
     "delayed_count",
@@ -26,47 +153,30 @@ LOWER_IS_BETTER = (
     "urgent_delayed_count",
     "urgent_overdue_value_hours",
 )
+if {k for k in LOWER_IS_BETTER} != {m.key for m in _DEFINITIONS if m.lower_is_better}:  # pragma: no cover
+    raise RuntimeError("LOWER_IS_BETTER and the metric registry disagree")
 
 # Short lowercase names of the ranking metrics, for sentences.
-RANKING_LABELS = {
-    "overdue_value_hours": "overdue value × hours",
-    "delayed_count": "number of delayed obligations",
-    "delayed_value": "delayed value",
-    "peak_overdue_value": "peak overdue value",
-    "unsettled_value": "value unsettled at the horizon",
-    "unsettled_count": "obligations unsettled at the horizon",
-    "late_count": "obligations settled late",
-    "overdue_obligation_hours": "overdue obligation-hours",
-    "urgent_delayed_count": "delayed priority-1 payments (e.g. payroll, tax)",
-    "urgent_overdue_value_hours": "overdue value × hours of priority-1 payments",
-}
+RANKING_LABELS = {key: METRICS[key].phrase for key in LOWER_IS_BETTER}
 
-HEADLINE_METRICS: tuple[tuple[str, str, str], ...] = (
-    ("on_time_count", "Settled on time (count)", "count"),
-    ("on_time_value", "Settled on time (value)", "money"),
-    ("late_count", "Settled late (count)", "count"),
-    ("late_value", "Settled late (value)", "money"),
-    ("unsettled_count", "Unsettled at horizon (count)", "count"),
-    ("unsettled_value", "Unsettled at horizon (value)", "money"),
-    ("peak_overdue_value", "Peak outstanding overdue value", "money"),
-    ("peak_overdue_hour", "Hour of peak overdue value", "hour"),
-    ("overdue_value_hours", "Overdue value x hours (disruption intensity)", "money_hours"),
-    ("mean_delay_settled_h", "Mean delay of completed payments (h)", "hours"),
-    ("p90_delay_settled_h", "90th percentile delay of completed payments (h)", "hours"),
-    ("max_delay_settled_h", "Longest delay of a completed payment (h)", "hours"),
-    ("blocked_service_unavailable_count", "Obligations ever blocked by an unavailable service", "count"),
-    ("blocked_capacity_count", "Obligations ever blocked by exhausted capacity", "count"),
-    ("blocked_cash_count", "Obligations ever blocked by insufficient cash", "count"),
-    ("participants_cash_short_count", "Participants with a cash-blocked payment", "count"),
-    ("backlog_hours_to_clear", "Hours to clear the overdue backlog after the outage", "hours"),
-    ("settled_via_backup_count", "Payments settled via a backup route", "count"),
-    ("intervention_funding", "Pre-funded liquidity supplied (buffers)", "money"),
-    ("credit_peak_total", "Credit line usage (sum of participants' peak draws)", "money"),
-    ("urgent_delayed_count", "Priority-1 payments delayed (e.g. payroll, tax)", "count"),
-    ("settled_via_offsetting_count", "Payments settled by multilateral offsetting", "count"),
-    ("offsetting_liquidity_saved", "Liquidity saved by offsetting (gross settled − net cash moved)", "money"),
-    ("reserve_held_count", "Payments held back by a reserve rule although they could be funded", "count"),
+_HEADLINE_KEYS = (
+    "on_time_count", "on_time_value", "late_count", "late_value", "unsettled_count", "unsettled_value",
+    "peak_overdue_value", "peak_overdue_hour", "overdue_value_hours", "mean_delay_settled_h", "p90_delay_settled_h",
+    "max_delay_settled_h", "blocked_service_unavailable_count", "blocked_capacity_count", "blocked_cash_count",
+    "participants_cash_short_count", "backlog_hours_to_clear", "settled_via_backup_count", "intervention_funding",
+    "credit_peak_total", "urgent_delayed_count", "settled_via_offsetting_count", "offsetting_liquidity_saved",
+    "reserve_held_count",
 )
+HEADLINE_METRICS: tuple[tuple[str, str, str], ...] = tuple(
+    (key, METRICS[key].title, METRICS[key].dimension) for key in _HEADLINE_KEYS)
+
+
+def metric(key: str) -> MetricDef:
+    """The registry entry for ``key`` (ValueError for an unknown metric)."""
+    try:
+        return METRICS[key]
+    except KeyError:
+        raise ValueError(f"unknown metric '{key}'; choose from {sorted(METRICS)}") from None
 
 
 def percentile(sorted_values: list[int], p: float) -> int | None:

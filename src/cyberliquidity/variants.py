@@ -47,6 +47,23 @@ def with_intervention(scenario: Scenario, *interventions: Intervention) -> Scena
     return replace(scenario, interventions=tuple(scenario.interventions) + tuple(interventions))
 
 
+MAX_HORIZON_HOURS = 24 * 31  # the model's limit (models.Scenario.horizon_hours)
+
+
+def observation_window(scenario: Scenario, horizon_hours: int) -> Scenario:
+    """The same payments (the *cohort*) observed over a longer window.
+
+    Only the horizon changes. Every obligation keeps its due hour, disruptions and interventions keep their
+    hours, and no payment is added, so a payment still unsettled at the old horizon can be seen to settle
+    later, or not. This separates "delayed beyond the window" (right-censoring) from "never settles under
+    these assumptions". Metrics that accumulate over hours (overdue value x hours) grow with the window, so
+    compare runs only at the same window. The window is capped at the model's limit of 31 days.
+    """
+    if horizon_hours < scenario.horizon_hours:
+        raise ValueError("a shorter window would cut payments out of the cohort; only longer windows are supported")
+    return replace(scenario, horizon_hours=min(horizon_hours, MAX_HORIZON_HOURS))
+
+
 def with_settings(scenario: Scenario, **settings: Any) -> Scenario:
     return replace(scenario, settings=scenario.settings.model_copy(update=settings))
 
@@ -129,8 +146,11 @@ def cash_unconstrained(scenario: Scenario, id: str = "cash_reference") -> Scenar
     """Reference variant in which cash can never bind.
 
     Every participant with outgoing obligations is pre-funded at hour 0 with the total
-    value of those obligations (explicitly recorded intervention funding). Whatever is
-    still delayed in this variant cannot be fixed by liquidity: it is route-limited.
+    value of those obligations (explicitly recorded intervention funding). This is one
+    schedule, not a bound on what liquidity can achieve: funding changes the order in
+    which payments reach scarce route capacity, so a smaller allocation can sometimes
+    settle more payments on time (docs/MODEL.md section 7.5). Only
+    ``sweep.unreachable_by_liquidity`` proves that a payment is beyond liquidity's reach.
     """
     outgoing = outgoing_totals(scenario)
     if not outgoing:

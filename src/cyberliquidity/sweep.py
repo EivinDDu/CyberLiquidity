@@ -1,20 +1,33 @@
-"""Liquidity diagnostics: the buffer grid search and the exact liquidity backstop.
+"""Liquidity diagnostics: the buffer grid search and the liquidity backstop.
 
 ``buffer_sweep`` reruns a stressed scenario with each buffer size in a user-supplied
 grid and reports the *smallest tested* buffer that achieves a selected outcome. This is
 not a proven minimum: a smaller untested amount might also work, and outcomes need not
-be monotone in the buffer size. A cash-unconstrained reference run identifies delays
-that no amount of liquidity can remove because the payment route itself is unavailable.
+be monotone in the buffer size. A failed sweep proves nothing either. The only
+impossibility it reports is one that follows from route states alone
+(``unreachable_by_liquidity``): an obligation that has no usable route in any hour in
+which the outcome needs it to settle cannot get there with any amount of money, because
+liquidity changes neither service states nor which routes a payment may use.
 
-``liquidity_backstop`` answers one narrower question exactly: which hour-0 pre-funding
-per participant makes cash non-binding for it, so that insufficient cash *alone* never
+The cash-unconstrained *reference run* (every payer pre-funded at hour 0 with the total of
+its outgoing obligations, which settles exactly like the backstop's non-binding credit line,
+docs/MODEL.md section 7.4) is one schedule, not a bound. Funding changes the order in which payments reach scarce
+route capacity, so a smaller or differently targeted allocation can settle *more*
+payments on time than the reference (docs/MODEL.md section 7.5 has a two-payment
+example). Its delays are therefore reported as "still delayed in the reference run", not
+as "beyond the reach of liquidity".
+
+``liquidity_backstop`` answers one narrower question exactly: which hour-0 pre-funding per
+participant *reproduces the reference schedule*, so that insufficient cash alone never
 holds up any of its payments? It runs the stressed scenario once with a non-binding,
 on-demand credit line and reads each participant's peak draw. docs/MODEL.md section 7.5
 shows that pre-funding exactly these peaks reproduces the credit run (sufficiency). With
 ``next_step`` recycling the peaks are also the smallest such amounts: one minor unit less
 for any participant brings back a cash block for it. With ``within_step`` recycling they
 are an upper bound, because a payer can sometimes wait for money arriving later in the
-same hour. Both properties are re-checked by extra simulation runs every time.
+same hour. Both properties are re-checked by extra simulation runs every time. The result
+is the funding that reproduces one schedule; it is not the best outcome liquidity can
+reach, and not a forecast of real liquidity needs.
 """
 
 from __future__ import annotations
@@ -33,6 +46,7 @@ from .models import (
     PriorityReserveIntervention,
     Scenario,
 )
+from .operational import OperationalModel
 from .variants import cash_unconstrained, make_buffer, make_credit_line, outgoing_totals, with_intervention
 
 OUTCOMES = {
@@ -60,6 +74,53 @@ def outcome_achieved(result: SimulationResult, outcome: str, participants: Seque
     raise ValueError(f"unknown outcome '{outcome}'; choose from {sorted(OUTCOMES)}")
 
 
+def _count(n: int, word: str) -> str:
+    return f"{n} {word}" + ("" if n == 1 else "s")
+
+
+def _outcome_hours(outcome: str, ob, horizon: int) -> range | None:
+    """The hours in which ``ob`` must settle for ``outcome`` (None: the outcome does not constrain its timing)."""
+    if outcome in ("all_on_time", "priority_on_time", "selected_payers_on_time"):
+        return range(ob.due_hour, ob.due_hour + 1)  # on time = settled in its due hour (never earlier)
+    if outcome == "no_unsettled_at_horizon":
+        return range(ob.due_hour, horizon)
+    return None  # no_cash_blocking concerns cash, not routes
+
+
+def unreachable_by_liquidity(result: SimulationResult, outcome: str, participants: Sequence[str] = ()) -> list[dict[str, Any]]:
+    """Obligations that no allocation of liquidity can bring to ``outcome`` (a proof under the model's rules).
+
+    An obligation qualifies when, in every hour in which the outcome needs it to settle, none of its eligible
+    routes is usable: a service on the route is unavailable or has no capacity at all, or the route (a backup) is
+    not yet active. Buffers and credit lines change neither service states nor route eligibility, so this holds
+    for every amount and every way of targeting it. Capacity that is merely used up by other payments does not
+    qualify, because funding can change which payment reaches it first.
+    """
+    if outcome not in OUTCOMES:
+        raise ValueError(f"unknown outcome '{outcome}'")
+    scenario = result.scenario
+    horizon = scenario.horizon_hours
+    op = OperationalModel(scenario, result.effective_disruptions)
+    chosen = set(participants)
+    out = []
+    for ob in scenario.obligations:
+        if outcome == "priority_on_time" and ob.priority != 1:
+            continue
+        if outcome == "selected_payers_on_time" and ob.payer not in chosen:
+            continue
+        hours = _outcome_hours(outcome, ob, horizon)
+        if hours is None:
+            continue
+        eligible = result.eligible_routes[ob.id]
+        if any(hour >= active and op.route_usable(route, result.service_status[hour])
+               for hour in hours for route, active in eligible):
+            continue
+        out.append({"obligation_id": ob.id, "payer": ob.payer, "recipient": ob.recipient, "amount": ob.amount,
+                    "due_hour": ob.due_hour, "routes": [route for route, _ in eligible],
+                    "hours_needed": [hours.start, hours.stop - 1]})
+    return sorted(out, key=lambda x: (-x["amount"], x["obligation_id"]))
+
+
 @dataclass(frozen=True)
 class SweepPoint:
     amount_each: int
@@ -75,21 +136,39 @@ class SweepResult:
     participants: tuple[str, ...]
     points: tuple[SweepPoint, ...]
     smallest_achieving: SweepPoint | None
-    reference_achieves: bool  # outcome reached when cash can never bind
-    route_limited: tuple[dict[str, Any], ...]  # still delayed with cash non-binding
+    reference_achieves: bool  # outcome reached in the cash-unconstrained reference run (one schedule, not a bound)
+    reference_delayed: tuple[dict[str, Any], ...]  # still delayed in that reference run
     reference_summary: dict[str, Any]
+    unreachable: tuple[dict[str, Any], ...] = ()  # provably out of reach of any liquidity (unreachable_by_liquidity)
+
+    @property
+    def route_limited(self) -> tuple[dict[str, Any], ...]:  # name used before 0.5
+        return self.reference_delayed
+
+    @property
+    def provably_unachievable(self) -> bool:
+        return bool(self.unreachable)
 
     def verdict(self, money) -> str:
         if self.smallest_achieving is not None:
             p = self.smallest_achieving
             return (f"Smallest tested buffer achieving the outcome: {money(p.amount_each)} per participant "
-                    f"({money(p.total_supplied)} in total). Not a proven minimum - only grid values were tested.")
-        if not self.reference_achieves:
-            return ("No tested buffer achieves the outcome, and it is not achievable by liquidity at all: even with cash "
-                    f"made non-binding for every participant, {len(self.route_limited)} obligation(s) remain delayed "
-                    "because their payment routes are unavailable or saturated.")
-        return ("No tested buffer achieves the outcome, although it is achievable when cash is non-binding for every "
-                "participant: extend the grid or buffer other participants.")
+                    f"({money(p.total_supplied)} in total). Only the grid values were tested: a smaller amount might "
+                    "also work, and outcomes need not be monotone in the amount.")
+        if self.unreachable:
+            n = len(self.unreachable)
+            return (f"No amount of liquidity can achieve this outcome: {_count(n, 'obligation')} "
+                    f"{'has' if n == 1 else 'have'} no usable route in the hour(s) in which the outcome needs "
+                    f"{'it' if n == 1 else 'them'} to settle (every route is down, has no capacity, or is not "
+                    "yet active). This follows from the route states alone, whatever the amounts.")
+        text = "No tested buffer achieved this outcome. That does not show that no buffer can."
+        if self.reference_achieves:
+            return text + (" The cash-unconstrained reference run does achieve it, so try larger amounts or other "
+                           "participants.")
+        return text + (f" The cash-unconstrained reference run misses it too ({_count(len(self.reference_delayed), 'obligation')} "
+                       "still delayed there), but that run is one schedule, not a bound: funding changes which payment "
+                       "reaches scarce route capacity first, so other amounts can settle more payments on time "
+                       "(docs/MODEL.md section 7.5).")
 
 
 def buffer_sweep(stressed: Scenario, participants: Sequence[str], grid: Sequence[int],
@@ -108,7 +187,7 @@ def buffer_sweep(stressed: Scenario, participants: Sequence[str], grid: Sequence
     smallest = next((p for p in points if p.achieved), None)
 
     reference = simulate(cash_unconstrained(stressed))
-    route_limited = tuple(
+    reference_delayed = tuple(
         {
             "obligation_id": o.obligation_id,
             "payer": o.payer,
@@ -129,8 +208,9 @@ def buffer_sweep(stressed: Scenario, participants: Sequence[str], grid: Sequence
         points=tuple(points),
         smallest_achieving=smallest,
         reference_achieves=outcome_achieved(reference, outcome, chosen),
-        route_limited=route_limited,
+        reference_delayed=reference_delayed,
         reference_summary=summarize(reference),
+        unreachable=() if smallest is not None else tuple(unreachable_by_liquidity(reference, outcome, chosen)),
     )
 
 
@@ -147,14 +227,16 @@ class BackstopResult:
     allocation: dict[str, int]  # smallest pre-funding found per participant (verified, see verdict)
     credit_summary: dict[str, Any]
     stress_summary: dict[str, Any]
-    verified_sufficient: bool  # the allocation reproduces the unlimited-liquidity outcome
+    verified_sufficient: bool  # the allocation reproduces the reference (unlimited-credit) schedule
     tight: tuple[str, ...]  # one minor unit less for this participant changes the outcome
     not_tight: tuple[str, ...]
-    route_limited_count: int  # still delayed with unlimited liquidity: liquidity cannot fix these
-    route_limited_value: int
+    reference_delayed_count: int  # still delayed in the reference schedule (not necessarily beyond liquidity's reach)
+    reference_delayed_value: int
     runs_used: int  # simulation runs started (a repeated trial reuses its earlier run)
     recycling: str = "within_step"
     runs_stopped_early: int = 0  # trial runs abandoned once their outcome could no longer match
+    unfixable_count: int = 0  # ... of which no funding can make on time: no usable route in the due hour
+    unfixable_value: int = 0
 
     @property
     def total_peak(self) -> int:
@@ -168,20 +250,49 @@ class BackstopResult:
     def all_tight(self) -> bool | None:
         return None if not (self.tight or self.not_tight) else not self.not_tight
 
+    @property
+    def route_limited_count(self) -> int:  # name used before 0.5
+        return self.reference_delayed_count
+
+    @property
+    def route_limited_value(self) -> int:  # name used before 0.5
+        return self.reference_delayed_value
+
+    def remaining_text(self, money) -> str:
+        """What the reference schedule leaves delayed, and how much of that is provably beyond liquidity."""
+        n, stuck = self.reference_delayed_count, self.unfixable_count
+        if not n:
+            return ""
+        text = f"That schedule still leaves {_count(n, 'obligation')} ({money(self.reference_delayed_value)}) delayed."
+        if stuck == n:
+            text += (f" {'It' if n == 1 else 'They'} cannot be on time with any funding: no route "
+                     f"{'it' if n == 1 else 'they'} may use is usable in {'its' if n == 1 else 'their'} due hour.")
+        elif stuck:
+            text += (f" {stuck} of them ({money(self.unfixable_value)}) cannot be on time with any funding: no route they "
+                     "may use is usable in their due hour.")
+        rest = n - stuck
+        if rest:
+            who = ("It waits" if n == 1 else "They wait") if not stuck else ("The other one waits" if rest == 1
+                                                                            else f"The other {rest} wait")
+            text += (f" {who} for route capacity that other payments use first. Funding that changes which payment "
+                     "reaches that capacity first could settle some of these on time, so this schedule is not "
+                     "necessarily the best outcome liquidity can reach.")
+        return text
+
     def verdict(self, money) -> str:
         funded = [p for p, v in self.allocation.items() if v > 0]
         if not funded:
-            text = ("No pre-funding is needed: this run already reaches the outcome it would have with unlimited "
-                    "liquidity, so liquidity is not what delays its payments.")
-            if self.route_limited_count:
-                text += (f" {self.route_limited_count} obligation(s) ({money(self.route_limited_value)}) are delayed by "
-                         "unavailable or saturated routes alone.")
-            return text
-        text = (f"{len(funded)} participant(s) need {money(self.total_allocation)} of hour-0 pre-funding in total so that "
-                "every payment settles exactly as it would with unlimited liquidity for them.")
+            text = ("No pre-funding is needed to reproduce the cash-unconstrained reference schedule: this run already "
+                    "settles every payment in the hour it settles with an unlimited credit line.")
+            remaining = self.remaining_text(money)
+            return text + (" " + remaining if remaining else "")
+        text = (f"{_count(len(funded), 'participant')} {'needs' if len(funded) == 1 else 'need'} "
+                f"{money(self.total_allocation)} of hour-0 pre-funding in total to "
+                "reproduce the cash-unconstrained reference schedule: every payment then settles in the same hour as "
+                "with an unlimited credit line for them.")
         if self.verified_sufficient and self.all_tight:
             text += (" Found by search and re-checked by simulation: one minor unit less for any of them changes the "
-                     "outcome (a locally smallest allocation; it is not a forecast of real liquidity needs).")
+                     "schedule (a locally smallest allocation; it is not a forecast of real liquidity needs).")
         elif self.verified_sufficient:
             text += (f" Re-checked by simulation; for {len(self.not_tight)} participant(s) a slightly smaller amount "
                      "might also work (outcomes need not be monotone in the amount).")
@@ -189,10 +300,8 @@ class BackstopResult:
             text += (f" Peak draws on an unlimited credit line total {money(self.total_peak)}: a credit line is drawn the "
                      "moment a payment is reached in the queue, while pre-funded cash can wait for money arriving "
                      "later in the same hour.")
-        if self.route_limited_count:
-            text += (f" {self.route_limited_count} obligation(s) ({money(self.route_limited_value)}) stay delayed regardless, "
-                     "because their routes are unavailable or saturated.")
-        return text
+        remaining = self.remaining_text(money)
+        return text + (" " + remaining if remaining else "")
 
 
 def _allocation_scenario(stressed: Scenario, amounts: dict[str, int], id: str) -> Scenario:
@@ -241,7 +350,9 @@ def liquidity_backstop(stressed: Scenario, participants: Sequence[str] | None = 
     runs = 1
     if not limits:
         summary = summarize(stress_result)
-        return BackstopResult((), (), {}, {}, summary, summary, True, (), (), 0, 0, runs, recycling)
+        unfixable = _cannot_be_on_time(stress_result, [o for o in stress_result.outcomes.values() if o.delayed])
+        return BackstopResult((), (), {}, {}, summary, summary, True, (), (), summary["delayed_count"],
+                              summary["delayed_value"], runs, recycling, 0, len(unfixable), sum(o.amount for o in unfixable))
     credit_run = simulate(with_intervention(stressed, make_credit_line(
         limits, available_from_hour=0, id=BACKSTOP_ID,
         provider="Diagnostic credit line (non-binding limit)",
@@ -327,6 +438,7 @@ def liquidity_backstop(stressed: Scenario, participants: Sequence[str] | None = 
         for p in sorted(peaks, key=lambda p: (-allocation.get(p, 0), -peaks[p], p))
     )
     still = [o for o in credit_run.outcomes.values() if o.delayed]
+    unfixable = _cannot_be_on_time(credit_run, still)
     return BackstopResult(
         participants=tuple(sorted(covered)),
         rows=rows,
@@ -337,9 +449,17 @@ def liquidity_backstop(stressed: Scenario, participants: Sequence[str] | None = 
         verified_sufficient=verified,
         tight=tuple(tight),
         not_tight=tuple(not_tight),
-        route_limited_count=len(still),
-        route_limited_value=sum(o.amount for o in still),
+        reference_delayed_count=len(still),
+        reference_delayed_value=sum(o.amount for o in still),
         runs_used=runs,
         recycling=recycling,
         runs_stopped_early=stopped,
+        unfixable_count=len(unfixable),
+        unfixable_value=sum(o.amount for o in unfixable),
     )
+
+
+def _cannot_be_on_time(result: SimulationResult, delayed) -> list:
+    """The delayed obligations that no funding can make on time (see ``unreachable_by_liquidity``)."""
+    blocked = {x["obligation_id"] for x in unreachable_by_liquidity(result, "all_on_time")}
+    return [o for o in delayed if o.obligation_id in blocked]

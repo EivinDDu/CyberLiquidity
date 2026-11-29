@@ -2,6 +2,70 @@
 
 All results are synthetic and conditional on the model's assumptions (docs/MODEL.md).
 
+## 0.5.0 (2026-11-29)
+
+A correctness release after an external review of 0.4.0. The review gave counterexamples in which the tool claimed more than the model shows. Each one is now a permanent regression test (`tests/test_review_regressions.py`). **No settlement rule changed**: the engine version stays 0.4.0, every 0.4 results digest still reproduces, and both experiments give the same numbers.
+
+### Claims limited to what the model shows
+- **Impossibility only where it is proven.** A sweep in which no tested buffer works now says *No tested buffer achieved this outcome. That does not show that no buffer can.* The tool says *no amount of liquidity* only for payments with no usable route in any hour the outcome needs (`sweep.unreachable_by_liquidity`). That claim follows from route states alone. A test checks it against every hour-0 buffer allocation on a grid for 300 random small scenarios (about 3,000 allocations).
+- **The backstop reproduces one reference schedule.** Its verdict says so, and says it is *not necessarily the best outcome liquidity can reach*. The model note (7.5) gives a two-payment example in which 100 per participant puts both payments on time and 200 per participant does not. The cash-unconstrained reference reports its delays as *still delayed in the reference run*.
+- **Attribution against the undisrupted run** (model note 6.5). A delay is attributed to the disruption only as *extra* delay compared with run A; anything at least as late in run A is *pre-existing*. The mechanism (direct, congestion, propagated, unexplained) is read from the blocking records in the extra hours only, and every link carries its hour. Steps are time-respecting paths. A run without a disruption, or an outage that starts after a shortfall already exists, no longer produces a contagion story. The participant and payment tables show the run-A values beside the run's.
+- **Explanations describe and compare.** A trace headline states what was recorded while the payment waited, then compares it with run A: *the delay is pre-existing: the disruption did not make it later*, or *the disruption adds N overdue hours*.
+- **Offsetting that forms no batch** is reported as a result of the greedy rule (*this does not show that there was no gridlock*). The model note gives a case in which the rule misses a pair that can be offset. The experiment write-up no longer calls the supply chain one-directional, because it contains payment cycles.
+
+### Exact replay
+- **Uploaded files are replayed exactly by default.** Run B is the file as written: every disruption, and every intervention it applies. Its results digest equals what `cyberliquidity run` prints for the file. Before, the app kept only the first disruption and dropped the file's interventions without saying so.
+- *Build a comparison from it* is the other mode. The file's disruptions become editable, its applied interventions are removed, and every change from the file is listed in the sidebar and in the export.
+- A response that cannot be combined with the file's own interventions is listed as *not compared*, with the reason.
+- Edits and settings belong to the uploaded file's content (keyed by its SHA-256), so two uploads no longer share them.
+
+### Robustness check
+- **Doing nothing** is one of the options in every variant.
+- **Response delivery**: two new variants, a backup that activates 3 h later than planned and a faster recovery that saves only half the hours.
+- **Combined check** (opt-in; `robustness --joint`): six combinations of adverse changes.
+- **The configured case is the comparison.** A faster recovery keeps its target disruption when variants move or scale outages; before, it was retargeted to the first disruption. In replay mode the file's own interventions stay applied in every variant. The page checks that the configured case equals runs B and C.
+- The briefing names the variants in which the leading response is beaten, and the Overview the groups of assumptions that change the answer.
+
+### Verification
+- **Integrity audit: 12 checks**, up from 4: numbering, accounts, ledger replay, settlements, routes, capacity, credit, funding, offsetting, outcomes, hourly series and totals. Service states are recomputed from the scenario. A stripped ledger, which passed 0.4's audit, now fails, and so do seven other kinds of corrupted result. No false alarm occurred in 3,094 random runs with every intervention type during development. The summary says what the audit does not check.
+- **Bundles carry per-file SHA-256 sums** (`manifest.json` and `SHA256SUMS`).
+- **New `cyberliquidity verify bundle.zip`** (and `make verify B=...`). It re-simulates every run and requires both digests and every run file to match a fresh run byte for byte, so an edited table is caught even if the hash list was recomputed. It has size limits and prints names from the archive safely. A bundle made with the 0.4.0 code passes it.
+- **One metric registry** (`metrics.METRICS`): one definition per metric with its unit, used for every table, chart and sentence. In 0.4, a count was shown as currency × hours in the robustness heatmap and in the report's combinations table, and as money in the command line's robustness table. The stress lab's criticality chart now plots the metric chosen for the ranking; 0.4 always plotted overdue value × hours.
+- **Exact rounding**: `Currency.to_minor` reads amounts as decimals and rounds half away from zero (1.005 EUR is 101 cents, not 100). Not-a-number, infinite and true/false values are rejected. The scenario editor's percentage scaling uses the same rule.
+- **Reserved account names**: party ids may not start with `external:`, `credit:` or `clearing:`, the engine's own ledger accounts.
+- **App tests fail on a visible error.** A tab that shows an error box, or reports an internal inconsistency, now fails the test. Before, the error boundary turned such failures into passing tests. Each tab must also show its essential content.
+
+### App
+- **Decision first.** The Overview opens with four tiles: payments delayed (and how many of them are later than without the disruption), participants short of cash, the best tested response, and what changes the answer (the groups of assumption variants in which that response is no longer best or within the materiality margin of the best). Long values wrap instead of being cut off. The answer follows, and the scenario facts are in a collapsed section.
+- **Explicit run actions** for the costly extras: the combined robustness check and the new *Does the observation window hide anything?* check, which re-runs every run with the same payments and a longer window.
+- The Contagion tab, the contagion map and the HTML report use the new attribution: kinds, extra value × hours, link hours, baseline columns.
+- Fixed: a one-hour scenario crashed the sidebar (a slider whose minimum equalled its maximum). Every slider now handles a single possible value and stale saved values.
+- The liquidity sections are renamed and reworded: *Liquidity backstop: reproducing the unlimited-credit schedule*, and *Beyond any liquidity* for provably unreachable payments.
+
+### Launcher, packaging and documentation
+- `start.command` and the Makefile reinstall the dependencies when `requirements.txt` or `pyproject.toml` change, for example after `git pull`. Before, they installed only on the first start. If an update fails while offline, the launcher starts with the installed versions and tries again next time.
+- Licensed under MIT (`LICENSE`; the Inter typeface keeps the SIL Open Font License 1.1).
+- Package metadata: the licence, keywords, classifiers and project links.
+- New `docs/SCOPE.md`: the one primary user and decision, the levels of evidence in the app, and templates for response metadata and input provenance.
+- Model note: related work (BoF-PSS3, IMF Working Paper WP/25/85, the ECB's macroprudential view of cyber stress testing), and new or rewritten sections 6.5, 6.7, 6.8, 7.2, 7.5, 7.8, 7.10 and 13. The README has a table of what each statement in the app rests on. `docs/NEXT_STEPS.md` states that expert validation and boundary sensitivity have not been done.
+
+### Tests
+- 558 tests (486 in 0.4.0), all passing on Python 3.13.7 and 3.11.13.
+- New `tests/test_review_regressions.py`: one test for each counterexample in the external review, plus deliberately corrupted results that the audit and `cyberliquidity verify` must reject.
+- The app tests now fail when a page shows an error box, or prints a Python list or dict where a reader expects words or a number.
+
+### Compatibility
+- Engine version 0.4.0, unchanged. Package version 0.5.0.
+- `analyse_cascade(result, baseline=None)` attributes against the baseline. When no baseline is passed, it simulates run A itself. The kind `unlinked` is replaced by `unexplained` and `pre_existing`, and `congestion` is new. `summary()` keeps `unlinked_count` and `unlinked_value` as aliases.
+- New parameters:
+  - `compare(..., exact=False)`;
+  - `robustness(..., fixed=(), joint=False)`, whose options now start with `"none"`;
+  - `assumption_variants(..., backup_delay_hours=3, recovery_factor=0.5, joint=False)`;
+  - `Explainer(result, baseline=None)`.
+- New functions: `sweep.unreachable_by_liquidity`, `variants.observation_window`, `export.verify_bundle`, `export.bundle_entries` and `metrics.metric`.
+- Scenario files whose party ids start with a reserved prefix are now rejected.
+- Benchmark (`make bench`): the robustness check now runs 12 variants with the do-nothing option, 107.6 / 105.9 ms on the default / cluster scenario, against 87.7 / 85.8 ms for 10 variants in 0.4. The engine workloads are unchanged within run-to-run noise.
+
 ## 0.4.0 (2026-11-27)
 
 ### Engine: faster, with the same results

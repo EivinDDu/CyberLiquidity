@@ -14,8 +14,8 @@ Metric: overdue value × hours (the sum over hours of the value of payments that
 | within step | 0% | 0% | 0% | 38% | 19% | 24% | 6% | 0% |
 | next step | 0% | 3% | 6% | 41% | 43% | 41% | 44% | 0% |
 
-  With too little cash, the participants who end the ring as net payers cannot cover even their net positions: the greedy rule removes their payments, the ring unravels and nothing settles (0%). With ample cash, firms pay one another directly and there is no gridlock left to resolve. Offsetting helps only in a middle band.
-- **One-directional supply chain:** across all 64 tested combinations of balance factor, recycling rule and outage duration, offsetting formed 0 batches. Its delays come from routes that are down and from cash that is genuinely missing, not from payments waiting for one another.
+  With too little cash, the participants who end the ring as net payers cannot cover even their net positions: the greedy rule removes their payments, the ring unravels and nothing settles (0%). With ample cash, firms pay one another directly and offsetting removes nothing more. Offsetting helps only in a middle band.
+- **Supply chain:** across all 64 tested combinations of balance factor, recycling rule and outage duration, the offsetting rule formed 0 batches. The rule is greedy: finding no batch does not show that no group of payments could have been settled together (section 7.8 of the model note).
 - **Across 300 random test structures:** offsetting formed at least one batch in 78; the disruption was lower in 77, unchanged in 222 and higher in 1. Settlement is path-dependent: settling a batch early can move cash away from a participant who needed it for a later payment. These shares describe the generated structures only.
 
 ## 2. Hoarding: does holding cash back for urgent payments help?

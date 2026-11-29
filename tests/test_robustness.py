@@ -34,7 +34,12 @@ def test_variants_change_one_assumption_at_a_time(default):
     variants = assumption_variants(base, default.disruptions)
     keys = [info["key"] for info, _, _ in variants]
     assert keys == ["configured", "recycling", "ordering", "start_earlier", "start_later", "duration_shorter",
-                    "duration_longer", "balances_lower", "balances_higher", "capacity_lower"]
+                    "duration_longer", "balances_lower", "balances_higher", "capacity_lower", "backup_later",
+                    "recovery_less"]
+    infos = {info["key"]: info for info, _, _ in variants}
+    # response delivery: the scenario is unchanged, the interventions deliver less
+    assert infos["backup_later"]["adjust"] == {"backup_delay_hours": 3}
+    assert infos["recovery_less"]["adjust"] == {"recovery_factor": 0.5}
     d = default.disruptions[0]
     by_key = {info["key"]: (scenario, ds) for info, scenario, ds in variants}
     assert by_key["recycling"][0].settings.liquidity_recycling == "next_step"
@@ -47,6 +52,22 @@ def test_variants_change_one_assumption_at_a_time(default):
     # everything else is untouched in each variant
     for key, (scenario, _ds) in by_key.items():
         assert scenario.obligations == base.obligations, key
+
+
+def test_joint_variants_combine_adverse_changes(default):
+    base = replace(default, disruptions=(), interventions=())
+    joint = {info["key"]: (info, scenario, ds) for info, scenario, ds in assumption_variants(base, default.disruptions,
+                                                                                             joint=True)}
+    assert [k for k in joint if k.startswith("joint_")] == ["joint_balances_capacity", "joint_balances_longer",
+                                                            "joint_backup_longer", "joint_recycling_earlier",
+                                                            "joint_recycling_later", "joint_all_adverse"]
+    _, both, ds = joint["joint_balances_capacity"]
+    assert both.participants[0].initial_balance == base.participants[0].initial_balance * 3 // 4
+    assert any(s.capacity_per_hour and s.capacity_per_hour < o.capacity_per_hour for s, o in zip(both.services, base.services))
+    assert ds == default.disruptions
+    info, worst, ds = joint["joint_all_adverse"]
+    assert ds[0].duration_hours == 18 and info["adjust"] == {"backup_delay_hours": 3, "recovery_factor": 0.5}
+    assert all(info["group"] == "combined" for key, (info, _, _) in joint.items() if key.startswith("joint_"))
 
 
 def test_a_shift_that_hits_the_start_of_the_horizon_is_not_duplicated(default):
@@ -77,18 +98,25 @@ def test_regret_wins_and_minimax_are_consistent(default_robust):
     summary = default_robust["summary"]
     minimax = default_robust["minimax_regret"]
     assert summary[minimax]["max_regret"] == min(x["max_regret"] for x in summary.values())
-    # in this scenario the backup stays best except when a 6 h outage is halved (then faster recovery removes it all)
+    # doing nothing is always an option, and its value is the variant's own stress run
+    assert default_robust["plans"][0] == "none" and all(v["values"]["none"] == v["stress_value"]
+                                                         for v in default_robust["variants"])
+    # in this scenario the backup stays best except when the outage is halved, or the backup comes 3 h later
     assert default_robust["configured_best"] == ["backup_beta"] and minimax == "backup_beta"
-    assert [b["variant"] for b in default_robust["configured_best_beaten_in"]["backup_beta"]] == ["duration_shorter"]
+    assert default_robust["configured_leader"] == "backup_beta"
+    assert [b["variant"] for b in default_robust["configured_best_beaten_in"]["backup_beta"]] == ["duration_shorter",
+                                                                                               "backup_later"]
+    assert default_robust["groups_that_change_the_answer"] == ["duration", "response delivery"]
     assert not default_robust["robust"]
 
 
 def test_plans_follow_the_moved_outage(default):
     plans = plans_from_candidates(default)
-    d = default.disruptions[0].model_copy(update={"start_hour": 40, "id": "Dx"})
+    d = default.disruptions[0].model_copy(update={"start_hour": 40})
     backup = plans["backup_beta"](default, d)
     assert backup.active_from_hour == 40 + (35 - 32)  # same activation delay after the outage starts
-    assert plans["faster_recovery"](default, d).disruption == "Dx"
+    # an intervention that names its target keeps it: variants move disruptions but keep their ids
+    assert plans["faster_recovery"](default, d).disruption == default.candidate_interventions[2].disruption == "D1"
 
 
 def test_zero_disruption_variants_count_harm_from_a_rule():
@@ -98,7 +126,7 @@ def test_zero_disruption_variants_count_harm_from_a_rule():
     assert later["stress_value"] == 0  # the vehicle maker has paid before the outage starts
     assert later["values"]["reserve_payroll"] > 0  # the reserve rule creates delays on its own
     assert "reserve_payroll" not in later["practically_best"]
-    assert r["summary"]["reserve_payroll"]["worsens_in"] == 10
+    assert r["summary"]["reserve_payroll"]["worsens_in"] == r["summary"]["reserve_payroll"]["tested"] == 12
     # offsetting needs each net payer to cover its net position: with 25 % less cash the ring unravels
     lower = next(v for v in r["variants"] if v["key"] == "balances_lower")
     assert lower["reduction_pct"]["offsetting"] == 0
@@ -106,7 +134,8 @@ def test_zero_disruption_variants_count_harm_from_a_rule():
 
 def test_briefing_paragraph_and_negative_reductions(default, default_robust):
     text = robustness_paragraph(default_robust)
-    assert text.startswith("**How robust is this ranking?**") and "9 of the 10" in text and "not weighted" in text
+    assert text.startswith("**How robust is this ranking?**") and "10 of the 12" in text and "not weighted" in text
+    assert "doing nothing included" in text
     cluster = load("cluster_gridlock_48h.json")
     paragraphs = briefing(compare(cluster))
     ranking = next(p for p in paragraphs if p.startswith("**Most effective"))

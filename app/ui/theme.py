@@ -79,8 +79,22 @@ CATEGORY_LABELS = {
 
 STATUS_ICON = {"available": "✓", "degraded": "⚠", "unavailable": "✕"}
 
-# Contagion kinds reuse the blocking-category colours: direct = operational, propagated = cash awaiting inflows.
-KIND_CATEGORY = {"direct": "operational_only", "propagated": "cash_awaiting_inflows", "unlinked": "cash_other"}
+# Attribution kinds (cyberliquidity.cascade) reuse the blocking-category colours: direct = operational,
+# congestion = the second operational hue, propagated = cash awaiting inflows, unexplained = neutral grey.
+# Pre-existing delays (not later than without the disruption) are drawn in the recessive axis grey.
+KIND_CATEGORY = {"direct": "operational_only", "congestion": "operational_and_cash",
+                 "propagated": "cash_awaiting_inflows", "unexplained": "cash_other"}
+KIND_NAMES = {
+    "direct": "Direct (held at a disrupted service)",
+    "congestion": "Congestion (capacity used by other payments)",
+    "propagated": "Contagion (payer short of cash, owed late money)",
+    "unexplained": "Later, but no recorded link",
+    "pre_existing": "Pre-existing (at least as late without the disruption)",
+}
+
+
+def kind_colour(pal: Palette, kind: str) -> str:
+    return pal.axis if kind == "pre_existing" else pal.categories[KIND_CATEGORY[kind]]
 
 FONT = "Inter, system-ui, -apple-system, 'Segoe UI', sans-serif"
 

@@ -197,9 +197,9 @@ Verdicts treat differences below 1% of the no-intervention disruption as practic
 
 ## 7. Exact liquidity backstop of each stressed run (default settings)
 
-Smallest hour-0 pre-funding per participant that reproduces the unlimited-liquidity outcome (found by search, re-checked by simulation), next to the peak draws on an unlimited credit line, and the delays that no liquidity removes.
+Locally smallest hour-0 pre-funding per participant that reproduces the schedule of the same run with an unlimited credit line (found by search, re-checked by simulation), next to the peak draws on that credit line and the payments still delayed in it. That schedule is one reference, not a bound: a different allocation can settle more payments on time (model note, section 7.5).
 
-| Case | Outage (h) | Pre-funding needed (EUR) | Participants | Credit-line peaks (EUR) | Still delayed (route-limited) | Verified |
+| Case | Outage (h) | Pre-funding that reproduces it (EUR) | Participants | Credit-line peaks (EUR) | Still delayed with unlimited credit | Verified |
 |---|---:|---:|---:|---:|---:|---|
 | stratus_outage | 2 | 0.00 | 0 | 1,000.00 | 3 | yes |
 | stratus_outage | 4 | 0.00 | 0 | 1,000.00 | 15 | yes |

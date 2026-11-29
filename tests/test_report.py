@@ -35,7 +35,7 @@ def test_report_is_self_contained_and_carries_the_evidence():
     assert DISCLAIMER in page and "The answer" in page and "<strong>20 of 138 payments are delayed</strong>" in page
     assert "Plotly.newPlot" in page and "<script src=" not in page  # library embedded: works offline
     assert c.runs["B"].digest()[:24] in page  # reproduction digests
-    assert "What liquidity can and cannot do" in page and "Combinations" in page
+    assert "What liquidity does here" in page and "Combinations" in page
     assert "How robust is the ranking?" not in page  # only when a robustness result is passed
 
 

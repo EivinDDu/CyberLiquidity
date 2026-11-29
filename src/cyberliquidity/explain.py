@@ -23,8 +23,25 @@ CAVEAT = (
     "Arrows show recorded blocking relationships: an operational block points to the unavailable "
     "service and its failed dependencies; a cash block points to the payer's overdue incoming payments "
     "at that hour (largest first). They are not a proof that the linked delay alone caused the shortfall; "
-    "compare with the baseline run for that."
+    "the comparison with the baseline run (no disruption) says whether the disruption made it later at all."
 )
+
+# What the blocking records show, in words that describe rather than assert a cause.
+RECORDED = {
+    "direct_operational": "every route it may use was unavailable or full",
+    "financial_propagation": "its payer was short of cash while owed overdue payments",
+    "liquidity_other": "its payer was short of cash and owed nothing overdue",
+    "mixed": "it was held at a route in some hours and short of cash in others",
+    "none": "no block was recorded",
+}
+
+
+def _status_phrase(outcome) -> str:
+    if outcome.status is Status.SETTLED_ON_TIME:
+        return "settles on time"
+    if outcome.status is Status.SETTLED_LATE:
+        return f"settles {outcome.delay_hours} h late (hour {outcome.settled_hour})"
+    return "is still unsettled at the horizon"
 
 
 @dataclass(frozen=True)
@@ -51,10 +68,16 @@ class Explanation:
 
 
 class Explainer:
-    """Builds explanations for one simulation result (indexes are built once)."""
+    """Builds explanations for one simulation result (indexes are built once).
 
-    def __init__(self, result: SimulationResult):
+    With ``baseline`` (the same payments without the disruption, run A) each headline also says whether the
+    payment is later than in the baseline: a delay that is at least as long without the disruption is
+    pre-existing, whatever the blocking records in this run look like.
+    """
+
+    def __init__(self, result: SimulationResult, baseline: SimulationResult | None = None):
         self.r = result
+        self.base = baseline
         self.s: Scenario = result.scenario
         self.names = result.scenario.names()
         self.obligations = result.scenario.obligations_by_id()
@@ -251,14 +274,25 @@ class Explainer:
                     "mechanism": o.mechanism.value,
                 })
         outcome = self.r.outcomes[oid]
+        recorded = RECORDED.get(outcome.mechanism.value, outcome.mechanism.value.replace("_", " "))
         if outcome.status is Status.SETTLED_ON_TIME:
             headline = f"{oid} settled on time."
         elif outcome.status is Status.SETTLED_LATE:
-            headline = f"{oid} settled {outcome.delay_hours} h late ({outcome.mechanism.value.replace('_', ' ')})."
+            headline = f"{oid} settled {outcome.delay_hours} h late. While it waited, {recorded}."
         else:
-            headline = f"{oid} was still unsettled at the horizon ({outcome.mechanism.value.replace('_', ' ')})."
+            headline = f"{oid} was still unsettled at the horizon. While it waited, {recorded}."
+        base = self.base.outcomes.get(oid) if self.base is not None else None
+        if base is not None and outcome.status is not Status.SETTLED_ON_TIME:
+            extra = outcome.overdue_hours - base.overdue_hours
+            if extra <= 0:
+                headline += (f" Without the disruption it {_status_phrase(base)}, so the delay is pre-existing: the "
+                             "disruption did not make it later.")
+            else:
+                headline += (f" Without the disruption it {_status_phrase(base)}: the disruption adds {extra} overdue "
+                             f"hour{'s' if extra != 1 else ''}.")
         return Explanation(oid, headline, tuple(chain), tuple(segments), tuple(inflows))
 
 
-def explain(result: SimulationResult, obligation_id: str, max_depth: int = 8) -> Explanation:
-    return Explainer(result).explain(obligation_id, max_depth=max_depth)
+def explain(result: SimulationResult, obligation_id: str, max_depth: int = 8,
+            baseline: SimulationResult | None = None) -> Explanation:
+    return Explainer(result, baseline).explain(obligation_id, max_depth=max_depth)

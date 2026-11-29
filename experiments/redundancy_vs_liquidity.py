@@ -11,8 +11,8 @@ and network) is held constant. The experiment varies only
 * two engine assumptions, as a robustness check (queue ordering, within-step recycling),
 * the outage start hour, as a second robustness check (alignment with the calendar).
 
-It also computes the exact liquidity backstop of every stressed run (the smallest
-pre-funding that reproduces the unlimited-liquidity outcome, re-checked by simulation).
+It also computes the exact liquidity backstop of every stressed run (a locally smallest
+pre-funding that reproduces the unlimited-credit schedule, re-checked by simulation).
 
 Everything is deterministic: there is no sampling and no Monte Carlo. Findings are
 properties of this model under these assumptions, not statements about real systems.
@@ -400,10 +400,11 @@ def findings_markdown(a: dict, base: Scenario, config: dict) -> str:
     lines += ["", f"{len(moved)} of {len(a['offset_stability'])} case-duration combinations change verdict when only the start "
               "hour moves (\"no disruption\" cells are ignored).", "",
               "## 7. Exact liquidity backstop of each stressed run (default settings)", "",
-              "Smallest hour-0 pre-funding per participant that reproduces the unlimited-liquidity outcome (found by "
-              "search, re-checked by simulation), next to the peak draws on an unlimited credit line, and the delays that "
-              "no liquidity removes.", "",
-              "| Case | Outage (h) | Pre-funding needed (EUR) | Participants | Credit-line peaks (EUR) | Still delayed (route-limited) | Verified |",
+              "Locally smallest hour-0 pre-funding per participant that reproduces the schedule of the same run with "
+              "an unlimited credit line (found by search, re-checked by simulation), next to the peak draws on that "
+              "credit line and the payments still delayed in it. That schedule is one reference, not a bound: a "
+              "different allocation can settle more payments on time (model note, section 7.5).", "",
+              "| Case | Outage (h) | Pre-funding that reproduces it (EUR) | Participants | Credit-line peaks (EUR) | Still delayed with unlimited credit | Verified |",
               "|---|---:|---:|---:|---:|---:|---|"]
     for b in a["backstops"]:
         verified = "yes" if b["verified_sufficient"] and b["all_tight"] in (True, None) else "partly"

@@ -16,6 +16,7 @@ from plotly.subplots import make_subplots
 
 from cyberliquidity.engine import CATEGORIES, SimulationResult
 from cyberliquidity.metrics import delay_distribution
+from cyberliquidity.metrics import metric as metric_def
 from cyberliquidity.models import Currency
 from cyberliquidity.sweep import SweepResult
 
@@ -256,24 +257,47 @@ def sweep_chart(sweep: SweepResult, pal: Palette, currency: Currency) -> go.Figu
 
 
 def generation_bars(cascade, pal: Palette, currency: Currency) -> go.Figure:
-    """Delayed value by contagion generation (0 = direct). Position carries the step; colour the kind."""
-    from .theme import KIND_CATEGORY
+    """Delayed value by contagion step, split by how the delay is attributed (cyberliquidity.cascade).
 
-    rows = cascade.by_generation
-    labels = [("Unlinked cash shortfall" if r["generation"] is None else
-               "Step 0 · direct" if r["generation"] == 0 else f"Step {r['generation']} · contagion") for r in rows]
+    Step 0 is a delay with direct or congestion evidence; step k a payment that waited for money delayed at step
+    k-1. Payments the disruption did not make later (pre-existing) and later ones with no recorded link get their
+    own rows, so they are never counted as contagion.
+    """
+    from .theme import KIND_NAMES, kind_colour
+
+    nodes = list(cascade.nodes.values())
+    rows: list[tuple[str, str, list]] = []
+    for kind, label in (("direct", "Step 0 · direct"), ("congestion", "Step 0 · congestion")):
+        group = [n for n in nodes if n.kind == kind]
+        if group:
+            rows.append((label, kind, group))
+    for g in range(1, (cascade.max_generation or 0) + 1):
+        group = [n for n in nodes if n.kind == "propagated" and n.generation == g]
+        if group:
+            rows.append((f"Step {g} · contagion", "propagated", group))
+    for kind, label in (("unexplained", "Later, no recorded link"), ("pre_existing", "Pre-existing")):
+        group = [n for n in nodes if n.kind == kind]
+        if group:
+            rows.append((label, kind, group))
+    labels = [label for label, _, _ in rows]
     fmt = _num_format(currency)
     fig = go.Figure()
-    for kind, name in (("direct", "Direct (operational block)"), ("propagated", "Propagated (payer short of cash)"),
-                       ("unlinked", "Cash shortfall, no recorded link")):
-        xs = [currency.to_major(r["value"]) if r["kind"] == kind else None for r in rows]
+    for kind in ("direct", "congestion", "propagated", "unexplained", "pre_existing"):
+        xs = [currency.to_major(sum(n.amount for n in group)) if k == kind else None for _, k, group in rows]
         if not any(x is not None for x in xs):
             continue
+        custom = []
+        for _, _, group in rows:
+            payers = sorted({n.payer for n in group})
+            custom.append([len(group), ", ".join(payers[:4]) + (" …" if len(payers) > 4 else ""),
+                           currency.format(sum(n.extra_value_hours for n in group)) + "·h"])
         fig.add_trace(go.Bar(
-            y=labels, x=xs, name=name, orientation="h",
-            marker=dict(color=pal.categories[KIND_CATEGORY[kind]], line=dict(width=0)),
-            customdata=[[r["count"], ", ".join(r["payers"][:4]) + (" …" if len(r["payers"]) > 4 else "")] for r in rows],
-            hovertemplate=f"%{{x:{fmt}}} {currency.code} in %{{customdata[0]}} payment(s)<br>payers: %{{customdata[1]}}<extra></extra>",
+            y=labels, x=xs, name=KIND_NAMES[kind], orientation="h",
+            marker=dict(color=kind_colour(pal, kind), line=dict(width=0)),
+            customdata=custom,
+            hovertemplate=(f"%{{x:{fmt}}} {currency.code} in %{{customdata[0]}} payment(s)"
+                           "<br>extra overdue value × hours against no disruption: %{customdata[2]}"
+                           "<br>payers: %{customdata[1]}<extra></extra>"),
         ))
     fig.update_layout(barmode="overlay", bargap=0.4)
     fig.update_yaxes(autorange="reversed", gridcolor="rgba(0,0,0,0)")
@@ -283,23 +307,23 @@ def generation_bars(cascade, pal: Palette, currency: Currency) -> go.Figure:
 
 
 def criticality_bars(rows: Sequence[dict], names: dict[str, str], pal: Palette, currency: Currency,
-                     selected: str | None = None) -> go.Figure:
-    """Overdue value x hours if each service fails in turn (same timing). One hue; selected service marked."""
-    fmt = _num_format(currency)
+                     selected: str | None = None, metric: str = "overdue_value_hours") -> go.Figure:
+    """The ranking metric if each service fails in turn (same timing). One hue; selected service marked."""
+    unit = metric_def(metric)
     labels = [names[r["service"]] + ("  ◀ B" if r["service"] == selected else "") for r in rows]
     fig = go.Figure(go.Bar(
-        y=labels, x=[currency.to_major(r["overdue_value_hours"]) for r in rows], orientation="h",
+        y=labels, x=[unit.chart_value(r[metric], currency) for r in rows], orientation="h",
         marker=dict(color=pal.runs["stress"], line=dict(width=0)),
-        customdata=[[r["delayed_count"], r["participants_cash_short_count"],
+        customdata=[[unit.format(r[metric], currency), r["delayed_count"], r["participants_cash_short_count"],
                      "-" if r["max_generation"] is None else r["max_generation"], len(r["routes_unavailable"])] for r in rows],
-        hovertemplate=(f"%{{x:{fmt}}} {currency.code}·h<br>%{{customdata[0]}} delayed · %{{customdata[1]}} short of cash"
-                       "<br>contagion steps %{customdata[2]} · routes down %{customdata[3]}<extra></extra>"),
+        hovertemplate=("%{customdata[0]}<br>%{customdata[1]} delayed · %{customdata[2]} short of cash"
+                       "<br>contagion steps %{customdata[3]} · routes down %{customdata[4]}<extra></extra>"),
     ))
     fig.update_layout(bargap=0.4)
     fig.update_yaxes(autorange="reversed", gridcolor="rgba(0,0,0,0)")
     fig.update_xaxes(showgrid=True, gridcolor=pal.grid)
-    return _layout(fig, pal, height=90 + 38 * len(rows), x_title=f"Overdue value × hours ({currency.code}·h)",
-                   legend=False, hovermode="closest")
+    return _layout(fig, pal, height=90 + 38 * len(rows), x_title=unit.axis_title(currency), legend=False,
+                   hovermode="closest")
 
 
 def profile_lines(rows: Sequence[dict], x_key: str, x_title: str, plan_labels: dict[str, str], plan_kinds: dict[str, str],
@@ -382,7 +406,7 @@ def robustness_heatmap(robust: dict, labels: dict[str, str], pal: Palette, curre
     x = [wrap(labels.get(k, k)) for k in plans]
     y = [r["label"] for r in rows]
     z, text, ink, hover = [], [], [], []
-    fmt = _num_format(currency)
+    unit = metric_def(robust.get("metric", "overdue_value_hours"))
     for r in rows:
         zr, tr, ir, hr = [], [], [], []
         for k in plans:
@@ -400,8 +424,8 @@ def robustness_heatmap(robust: dict, labels: dict[str, str], pal: Palette, curre
             ir.append(pal.surface if strength >= 60 else pal.text)
             hr.append(f"{r['label']}<br>{labels.get(k, k)}: "
                       + ("not applicable" if value is None else
-                         f"{currency.to_major(value):{fmt}} {currency.code}·h against "
-                         f"{currency.to_major(r['stress_value']):{fmt}} without an intervention"))
+                         f"{unit.format(value, currency)} against {unit.format(r['stress_value'], currency)} "
+                         "without an intervention"))
         z.append(zr)
         text.append(tr)
         ink.append(ir)

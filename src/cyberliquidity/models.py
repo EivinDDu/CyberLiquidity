@@ -21,9 +21,11 @@ They are coupled only through ``Obligation.routes``.
 
 from __future__ import annotations
 
+import math
 import re
 import unicodedata
 from collections import Counter
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from enum import Enum
 from typing import Annotated, Literal
 
@@ -37,6 +39,10 @@ DISCLAIMER = (
     "forecasts of real incidents."
 )
 _MAX_REPORTED_ERRORS = 40
+# Cash-ledger accounts the engine creates for intervention funding, credit lines and offsetting
+# (``external:<id>``, ``credit:<id>``, ``clearing:<id>``). Party ids may not use these prefixes, so a
+# ledger account name always identifies exactly one kind of account.
+RESERVED_ACCOUNT_PREFIXES = ("external:", "credit:", "clearing:")
 
 Id = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_.:\-]+$")]
 
@@ -98,10 +104,26 @@ class Currency(_Frozen):
         """Convert to major units for display/plotting only (never used in the engine)."""
         return minor / (10**self.minor_units)
 
-    def to_minor(self, major: float | int) -> int:
-        """Convert a user-entered major amount to integer minor units (rounded half up)."""
-        scaled = round(float(major) * (10**self.minor_units))
-        return int(scaled)
+    def to_minor(self, major: float | int | str | Decimal) -> int:
+        """Convert a user-entered major amount to integer minor units, rounding half away from zero.
+
+        The amount is read as the decimal number it is written as, not as a binary float:
+        0.005 EUR is 1 cent and 1.005 EUR is 101 cents (``round(1.005 * 100)`` would give 100).
+        Floats are converted through their shortest exact representation (``repr``), so a
+        value typed into a number field converts exactly as typed. Not-a-number and infinite
+        values are rejected.
+        """
+        if isinstance(major, bool):
+            raise TypeError("an amount must be a number, not a truth value")
+        if isinstance(major, float) and not math.isfinite(major):
+            raise ValueError(f"amount {major!r} is not a finite number")
+        try:
+            value = major if isinstance(major, Decimal) else Decimal(repr(major) if isinstance(major, float) else str(major))
+        except InvalidOperation as exc:
+            raise ValueError(f"amount {major!r} is not a number") from exc
+        if not value.is_finite():
+            raise ValueError(f"amount {major!r} is not a finite number")
+        return int(value.scaleb(self.minor_units).quantize(Decimal(1), rounding=ROUND_HALF_UP))
 
 
 def format_money(minor: int, currency: Currency, with_code: bool = True) -> str:
@@ -478,6 +500,10 @@ def scenario_errors(s: Scenario) -> list[str]:
     node_ids += [x.id for x in s.participants] + [x.id for x in s.external_parties]
     for dup in _duplicates(node_ids):
         errors.append(f"Duplicate id '{dup}': services, routes, participants and external parties share one id namespace.")
+    for party in [x.id for x in s.participants] + [x.id for x in s.external_parties]:
+        if party.startswith(RESERVED_ACCOUNT_PREFIXES):
+            errors.append(f"Party id '{party}' starts with a reserved prefix ({', '.join(RESERVED_ACCOUNT_PREFIXES)}): "
+                          "the engine uses these names for funding, credit and clearing accounts in the cash ledger.")
     for dup in _duplicates([o.id for o in s.obligations]):
         errors.append(f"Duplicate obligation id '{dup}'.")
     for dup in _duplicates([d.id for d in s.disruptions]):
